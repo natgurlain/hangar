@@ -46,6 +46,10 @@ class H(BaseHTTPRequestHandler):
         if not self._authed():
             return
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        time.sleep(float(os.environ.get("FAKE_QUEUE_S", 0)))       # waiting behind other requests, like a one-slot engine
+        if os.environ.get("FAKE_POST_STATUS"):
+            self.send_error(int(os.environ["FAKE_POST_STATUS"]), "engine says no")
+            return
         if not body.get("stream"):
             return self._send({"model": NAME, "choices": [{"message": {"content": f"hi from {NAME}"}}]})
         self.send_response(200)

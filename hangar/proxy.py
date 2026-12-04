@@ -17,6 +17,10 @@ CLIENT_AUTH = {"authorization", "x-api-key"}
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization",
        "proxy-authenticate", "content-length", "host"}
 MAX_BODY = 64 << 20
+# A streaming request that waits longer than this for the engine (queued behind other requests on a one-slot engine,
+# or behind a model start) gets its 200 and SSE headers now, then a comment line this often until the engine answers.
+# Node's fetch gives up after 5 minutes without response headers, and some clients after 5 minutes without a byte.
+HEARTBEAT_S = 15.0
 _swap = threading.Lock()
 _last_used = {}
 _inflight = {}
@@ -83,6 +87,13 @@ def ensure(name, log=print):
                 with _inflight_lock:
                     _stopping.difference_update(v["recipe"] for v in victims)
         return bays.up(name, log=log)
+
+
+def _wants_stream(body):
+    try:
+        return json.loads(body or b"{}").get("stream") is True
+    except (ValueError, AttributeError):
+        return False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -157,6 +168,75 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "missing 'model'", "models": config.recipe_names()})
         self._forward(name, body)
 
+    def _chunk(self, data):
+        self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+        self.wfile.flush()
+
+    def _sse_error(self, code, message):
+        """An error after the 200 and SSE headers went out: the OpenAI clients raise on a data event with "error"."""
+        ev = {"error": {"message": message, "type": "hangar_error", "code": code}}
+        self._chunk(b"data: " + json.dumps(ev).encode() + b"\n\n")
+        self._chunk(b"data: [DONE]\n\n")
+        self.wfile.write(b"0\r\n\r\n")
+
+    def _open(self, name, body, start):
+        """Start the model if needed and send the request on: ((response, connection), None) or (None, (code, json))."""
+        try:
+            if start:
+                b = ensure(name, log=lambda m: print(time.strftime("%T"), m, flush=True))
+            elif not _usable(b := bays.bay(name)):
+                return None, (409, {"error": f"{name} is not up (GET never starts a model)"})
+        except Exception as e:  # noqa: BLE001 - report swap/start failures to the client
+            return None, (503, {"error": str(e)})
+        _last_used[name] = time.time()
+        conn = http.client.HTTPConnection("127.0.0.1", b["port"], timeout=3600)
+        # The client's own key never reaches the engine: drop it in any spelling (Node sends lowercase
+        # `authorization`, Anthropic clients `x-api-key`), then add the bay's.
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP | CLIENT_AUTH}
+        if b.get("key"):
+            headers["Authorization"] = f"Bearer {b['key']}"
+        try:
+            conn.request(self.command, self.path, body=body or None, headers=headers)
+            return (conn.getresponse(), conn), None
+        except OSError as e:
+            conn.close()
+            return None, (502, {"error": f"{name}: {e}"})
+
+    def _open_with_heartbeat(self, name, body, start):
+        """_open for a streaming request. If the engine hasn't answered in HEARTBEAT_S, send the 200 and SSE headers and
+        a comment line every HEARTBEAT_S while it waits. Returns (opened, error, headers_sent)."""
+        box = {}
+
+        def run():
+            r = self._open(name, body, start)
+            with lock:
+                box["r"] = r
+                if box.get("gone") and r[0]:       # the client left while it waited: don't keep the engine busy
+                    r[0][1].close()
+
+        lock = threading.Lock()
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(HEARTBEAT_S)
+        if not t.is_alive():
+            return (*box["r"], False)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            while t.is_alive():
+                self._chunk(b": hangar: waiting for the model\n\n")
+                t.join(HEARTBEAT_S)
+        except OSError:
+            with lock:
+                box["gone"] = True
+                if box.get("r") and box["r"][0]:
+                    box["r"][0][1].close()
+            raise
+        return (*box["r"], True)
+
     def _forward(self, name, body, start=True):
         if name not in config.recipe_names():
             return self._json(404, {"error": f"unknown model '{name}'", "models": config.recipe_names()})
@@ -164,35 +244,29 @@ class Handler(BaseHTTPRequestHandler):
             _inflight[name] = _inflight.get(name, 0) + 1
         sent = False
         try:
-            try:
-                if start:
-                    b = ensure(name, log=lambda m: print(time.strftime("%T"), m, flush=True))
-                elif not _usable(b := bays.bay(name)):
-                    return self._json(409, {"error": f"{name} is not up (GET never starts a model)"})
-            except Exception as e:  # noqa: BLE001 - report swap/start failures to the client
-                return self._json(503, {"error": str(e)})
-            _last_used[name] = time.time()
-            conn = http.client.HTTPConnection("127.0.0.1", b["port"], timeout=3600)
-            # The client's own key never reaches the engine: drop it in any spelling (Node sends lowercase
-            # `authorization`, Anthropic clients `x-api-key`), then add the bay's.
-            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP | CLIENT_AUTH}
-            if b.get("key"):
-                headers["Authorization"] = f"Bearer {b['key']}"
-            try:
-                conn.request(self.command, self.path, body=body or None, headers=headers)
-                resp = conn.getresponse()
-            except OSError as e:
-                return self._json(502, {"error": f"{name}: {e}"})
-            self.send_response(resp.status)
-            sent = True
-            for k, v in resp.getheaders():
-                if k.lower() not in HOP:
-                    self.send_header(k, v)
-            self.send_header("Transfer-Encoding", "chunked")
-            self.end_headers()
+            if start and _wants_stream(body):
+                opened, err, sent = self._open_with_heartbeat(name, body, start)
+            else:
+                opened, err = self._open(name, body, start)
+            if err:
+                if sent:
+                    return self._sse_error(err[0], err[1]["error"])
+                return self._json(*err)
+            resp, conn = opened
+            if sent and resp.status != 200:    # the engine refused it after the 200 went out
+                detail = resp.read().decode(errors="replace")[:2000]
+                conn.close()
+                return self._sse_error(resp.status, detail or f"engine answered {resp.status}")
+            if not sent:
+                self.send_response(resp.status)
+                sent = True
+                for k, v in resp.getheaders():
+                    if k.lower() not in HOP:
+                        self.send_header(k, v)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
             while chunk := resp.read1(65536):
-                self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
-                self.wfile.flush()
+                self._chunk(chunk)
             self.wfile.write(b"0\r\n\r\n")
             conn.close()
         except OSError:
@@ -203,7 +277,6 @@ class Handler(BaseHTTPRequestHandler):
                 if _inflight.get(name):
                     _inflight[name] -= 1
             _last_used[name] = time.time()
-
 
 def serve(port=8081, host="127.0.0.1"):
     if host not in ("127.0.0.1", "::1", "localhost"):

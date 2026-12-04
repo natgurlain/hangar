@@ -164,6 +164,11 @@ class TestBaysAndProxy(Env):
         self.addCleanup(srv.shutdown)
         return srv.server_address[1]
 
+    def heartbeat(self, s):
+        old = proxy.HEARTBEAT_S
+        proxy.HEARTBEAT_S = s
+        self.addCleanup(setattr, proxy, "HEARTBEAT_S", old)
+
     def call(self, port, model, stream=True, host="127.0.0.1", body=None, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
         if body is None:
@@ -199,6 +204,43 @@ class TestBaysAndProxy(Env):
         self.assertEqual(st, 200, txt)
         self.assertIn('"delta": "b"', txt)
         self.assertEqual([b["recipe"] for b in bays.bays()], ["b"])
+
+    def test_a_queued_stream_gets_headers_and_keepalives_before_the_engine_answers(self):
+        """Node's fetch drops a request after 5 minutes without response headers: a stream waiting on a busy one-slot
+        engine gets its 200 and SSE headers early, comment lines while it waits, then the engine's own events."""
+        self.recipe("a")
+        self.heartbeat(0.2)
+        os.environ["FAKE_QUEUE_S"] = "1"
+        self.addCleanup(os.environ.pop, "FAKE_QUEUE_S", None)
+        port = self.start_proxy()
+        self.call(port, "a", stream=False)                      # up, so the wait below is only the engine's
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        t0 = time.monotonic()
+        c.request("POST", "/v1/chat/completions", body=json.dumps({"model": "a", "stream": True, "messages": []}),
+                  headers={"Content-Type": "application/json", "Host": "127.0.0.1"})
+        r = c.getresponse()
+        self.assertLess(time.monotonic() - t0, 0.9, "headers waited for the engine")
+        self.assertEqual(r.status, 200)
+        self.assertEqual(r.getheader("Content-Type"), "text/event-stream")
+        txt = r.read().decode()
+        self.assertIn(": hangar: waiting for the model", txt)
+        self.assertIn('"delta": "a"', txt)
+        self.assertIn("[DONE]", txt)
+        st, txt = self.call(port, "a", stream=False)            # non-streaming requests are passed through as they were
+        self.assertEqual(st, 200)
+        self.assertNotIn("waiting", txt)
+
+    def test_an_engine_error_after_early_headers_becomes_an_sse_error(self):
+        self.recipe("a")
+        self.heartbeat(0.2)
+        os.environ.update(FAKE_QUEUE_S="0.6", FAKE_POST_STATUS="503")
+        self.addCleanup(os.environ.pop, "FAKE_QUEUE_S", None)
+        self.addCleanup(os.environ.pop, "FAKE_POST_STATUS", None)
+        port = self.start_proxy()
+        st, txt = self.call(port, "a")
+        self.assertEqual(st, 200)
+        self.assertIn('"error"', txt)
+        self.assertIn('"code": 503', txt)
 
     def test_hold_blocks_swap(self):
         self.recipe("a")
