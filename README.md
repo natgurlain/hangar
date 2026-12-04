@@ -97,7 +97,11 @@ make an untrusted recipe safe.
 | Model | Engine | Card | Status |
 |---|---|---|---|
 | `inkling-2-mini` | llamAmpere v0.7.5 | 24 GB | measured through hangar on an RTX 3090: 384K context on the card (23.1 GB used), 172 tok/s on code with the drafter, cold start 34 s, restart 7.5 s ([inkling-3090](https://github.com/natgurlain/inkling-3090)) |
-| `qwen4-35b-a3b` | llama.cpp v1.1.1 | 24 GB | **not yet measured.** Profiles follow Unsloth's 24 GB guidance (UD-IQ4_XS, engram in RAM, MTP on) |
+| `qwen4-35b-a3b` | llama.cpp v1.1.1 | 24 GB | measured through hangar on an RTX 3090, MTP on, thinking off, 512-token answers, median of 6: **128K profile** 163.7 tok/s on code, 139.1 on prose (23.1 GB used); **256K profile** 110.9 code, 86.2 prose (8 expert layers in RAM) |
+
+For comparison, the [Strata `qwen4-opt` fork](https://github.com/alesha-pro/Strata) on the same card, same client and
+prompts, at 256K context: 293.8 tok/s on code and 251.1 on prose with its MTP and 40.5K draft vocabulary, 186.0 with
+every drafter off. Its README claims 319.6 / 288.8 / 181.4. Strata isn't a hangar engine yet.
 
 ## Fit: how much context fits
 

@@ -27,7 +27,7 @@ ctx = 65536
 ctx = 131072
 [profiles.256k]
 ctx = 262144
-flags = ["--n-cpu-moe", "4"]                 # some experts to RAM to make room for the cache
+flags = ["--n-cpu-moe", "8"]                 # 8 expert layers to RAM: 4 ran out of VRAM for the MTP context (measured, RTX 3090)
 [profiles.nothink]
 ctx = 131072
 flags = ["--reasoning", "off", "--temp", "0.7", "--top-p", "0.8", "--presence-penalty", "1.5"]
