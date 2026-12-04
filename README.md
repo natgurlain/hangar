@@ -9,7 +9,7 @@ least recently used model that isn't held. Your tools see one URL, and the model
 
 ```
    your tools ──► hangar serve (127.0.0.1:8081/v1) ──► bay GPU 0: inkling-2-mini   (llamAmpere)
-                                                   └► bay GPU 1: qwen4-35b-a3b    (llama.cpp)
+                                                   └► bay GPU 1: qwen4-35b-a3b    (Strata)
 ```
 
 There are no dependencies beyond Python 3.11+, git, cmake and the CUDA toolkit. It needs no Docker and no daemon
@@ -20,7 +20,7 @@ manager, and it binds to localhost only.
 ```bash
 git clone https://github.com/natgurlain/hangar && cd hangar
 ./hangar.sh doctor                      # driver, toolkit, GPUs, recipes
-./hangar.sh setup qwen4-35b-a3b         # build the pinned llama.cpp, download + verify ~33 GB
+./hangar.sh setup qwen4-35b-a3b         # build the pinned Strata, download + verify ~34 GB, convert
 ./hangar.sh fit qwen4-35b-a3b           # how much context fits on your card
 ./hangar.sh serve                       # http://127.0.0.1:8081/v1
 ```
@@ -88,6 +88,17 @@ kv_type = "q8_0"
 error, not passed through. Engines (`engines/*.toml`) say how to build and start each server. Several commits of one
 engine can live side by side, in `work/engines/<engine>-<commit>/`.
 
+Three more pieces, used by the Strata recipe:
+
+* **`store`**: the folder under `work/models/` that holds a recipe's files. Recipes of the same model share one, so
+  `qwen4-35b-a3b` (Strata) and `qwen4-35b-a3b-llamacpp` use one 34 GB download.
+* **`[[prepare]]`** steps: commands `setup` runs after the downloads, each making one file or folder (`out`) inside
+  the store. The output's `.ok` marker holds the hash of the command, so a step reruns only when its output is missing
+  or its command changed. `{python}` is the engine's venv, `{src}` its source tree, `{dir}` the store.
+* **Engines configured by a JSON file**: an engine's `[config]` table is a template hangar fills and writes for each
+  bay, passed to the server as `{engine_config}`. A list item `"{args}"` becomes the recipe's and profile's flags, and
+  a recipe's `[serve.config]` is merged over the template.
+
 **Recipes and engines are code.** They choose what gets built and run on your machine. Only use ones you've read.
 hangar refuses unpinned commits, non-https sources, and loader variables (`LD_*`, `DYLD_*`) in `env`, but it can't
 make an untrusted recipe safe.
@@ -97,11 +108,12 @@ make an untrusted recipe safe.
 | Model | Engine | Card | Status |
 |---|---|---|---|
 | `inkling-2-mini` | llamAmpere v0.7.5 | 24 GB | measured through hangar on an RTX 3090: 384K context on the card (23.1 GB used), 172 tok/s on code with the drafter, cold start 34 s, restart 7.5 s ([inkling-3090](https://github.com/natgurlain/inkling-3090)) |
-| `qwen4-35b-a3b` | llama.cpp v1.1.1 | 24 GB | measured through hangar on an RTX 3090, MTP on, thinking off, 512-token answers, median of 6: **128K profile** 163.7 tok/s on code, 139.1 on prose (23.1 GB used); **256K profile** 110.9 code, 86.2 prose (8 expert layers in RAM) |
+| `qwen4-35b-a3b` | [Strata `qwen4-opt`](https://github.com/alesha-pro/Strata) | 24 GB | measured on an RTX 3090: **256K profile** 293.8 tok/s on code, 251.1 on prose with MTP (186.0 with every drafter off), 24.0 GB used, images on a CPU encoder; **512K profile** 246.0 / 195.0 |
+| `qwen4-35b-a3b-llamacpp` | llama.cpp v1.1.1 | 24 GB | measured on an RTX 3090: **128K profile** 163.7 tok/s on code, 139.1 on prose (23.1 GB used); **256K profile** 110.9 / 86.2 (8 expert layers in RAM) |
 
-For comparison, the [Strata `qwen4-opt` fork](https://github.com/alesha-pro/Strata) on the same card, same client and
-prompts, at 256K context: 293.8 tok/s on code and 251.1 on prose with its MTP and 40.5K draft vocabulary, 186.0 with
-every drafter off. Its README claims 319.6 / 288.8 / 181.4. Strata isn't a hangar engine yet.
+All Qwen4 numbers: MTP on unless noted, thinking off, 512-token answers, median of 6, same client and prompts.
+Strata's README claims 319.6 / 288.8 tok/s (code / prose) and 181.4 with MTP off; we measured below its MTP numbers
+and above its MTP-off number.
 
 ## Fit: how much context fits
 

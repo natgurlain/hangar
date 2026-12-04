@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import bays, config
 
+CLIENT_AUTH = {"authorization", "x-api-key"}
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization",
        "proxy-authenticate", "content-length", "host"}
 MAX_BODY = 64 << 20
@@ -172,7 +173,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(503, {"error": str(e)})
             _last_used[name] = time.time()
             conn = http.client.HTTPConnection("127.0.0.1", b["port"], timeout=3600)
-            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+            # The client's own key never reaches the engine: drop it in any spelling (Node sends lowercase
+            # `authorization`, Anthropic clients `x-api-key`), then add the bay's.
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP | CLIENT_AUTH}
             if b.get("key"):
                 headers["Authorization"] = f"Bearer {b['key']}"
             try:

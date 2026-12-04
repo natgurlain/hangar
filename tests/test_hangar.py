@@ -233,6 +233,14 @@ class TestBaysAndProxy(Env):
         self.assertEqual(self.get(b["port"], "/props")[0], 401)
         self.assertEqual(self.get(b["port"], "/props", {"Authorization": f"Bearer {b['key']}"})[0], 200)
 
+    def test_client_keys_in_any_spelling_are_replaced_by_the_bay_key(self):
+        self.recipe("a")
+        port = self.start_proxy()
+        # Node clients send a lowercase header; if it were passed along next to the bay key, the engine would read
+        # the client's key first and refuse with 401.
+        st, txt = self.call(port, "a", headers={"authorization": "Bearer client-key", "x-api-key": "client-key"})
+        self.assertEqual(st, 200, txt)
+
     def test_requests_during_start_wait_for_it(self):
         os.environ["FAKE_START_S"] = "2"
         self.recipe("a")
