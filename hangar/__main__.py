@@ -1,0 +1,147 @@
+"""hangar: serve local models on your own GPUs, one OpenAI-compatible endpoint for all of them.
+
+  hangar ls                         recipes, and which are up
+  hangar setup <model>              build its pinned engine, download and verify its files
+  hangar up <model> [profile] [--gpu 0,1]
+  hangar down <model>|all
+  hangar status                     bays, GPUs, memory
+  hangar log <model>                follow a model's server log
+  hangar fit <model> [--vram MiB] [--kv q8_0] [--slots N]
+  hangar serve [--port 8081]        the endpoint; swaps models on request
+  hangar hold|release <model>       keep a model from being swapped out
+  hangar doctor                     check tools, GPUs and recipes
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+
+from . import bays, config, fit, gpu, proxy
+
+
+def cmd_ls(a):
+    up = {b["recipe"]: b for b in bays.bays()}
+    held = proxy.holds()
+    for n in config.recipe_names():
+        try:
+            r = config.recipe(n)
+        except config.ConfigError as e:
+            print(f"  {n:<22} BROKEN: {e}")
+            continue
+        state = f"up [{up[n]['profile']}] gpu {up[n]['gpus']}" if n in up else "parked"
+        print(f"  {n:<22} {r.engine:<11} profiles: {', '.join(r.profiles):<26} {state}{'  (held)' if n in held else ''}")
+
+
+def cmd_setup(a):
+    from .setup import setup
+    setup(a.model)
+
+
+def cmd_up(a):
+    gpus = [int(x) for x in a.gpu.split(",")] if a.gpu else None
+    bays.up(a.model, a.profile, gpus=gpus)
+
+
+def cmd_down(a):
+    names = [b["recipe"] for b in bays.bays()] if a.model == "all" else [a.model]
+    for n in names:
+        print(("stopped " if bays.down(n) else "not running: ") + n)
+
+
+def cmd_status(a):
+    for g in gpu.gpus():
+        on = [b["recipe"] for b in bays.bays() if g.index in b["gpus"]]
+        print(f"GPU {g.index} {g.name}: {g.used_mib}/{g.total_mib} MiB used, {g.power_limit_w:.0f} W limit"
+              f"  {', '.join(on) or '(empty)'}")
+    for b in bays.bays():
+        print(f"  {b['recipe']} [{b['profile']}, ctx {b['ctx']}] pid {b['pid']} port {b['port']} "
+              f"{b['engine']}@{b['commit'][:8]}")
+    if not gpu.gpus():
+        print("no NVIDIA GPU found (nvidia-smi)")
+
+
+def cmd_log(a):
+    p = bays.run_dir() / f"{a.model}.log"
+    if not p.exists():
+        sys.exit(f"no log for {a.model}")
+    os.execvp("tail", ["tail", "-n", "60", "-f", str(p)])
+
+
+def cmd_fit(a):
+    r = config.recipe(a.model)
+    cards = gpu.gpus()
+    vram = a.vram or (cards[0].total_mib if cards else None)
+    if not vram:
+        sys.exit("no GPU found; pass --vram MiB")
+    e = fit.estimate(r, vram, headroom_mib=a.headroom, kv_type=a.kv, slots=a.slots)
+    print(f"{r.name}: {e['arch']}, {e['layers']} layers ({e['full_attn_layers']} with a KV cache), "
+          f"{e['kv_heads']} KV heads x {e['k_len']}+{e['v_len']}")
+    print(f"  on GPU: weights {e['weights_gpu_mib']} MiB + drafter {e['extra_gpu_mib']} + compute ~{e['compute_mib']} "
+          f"+ headroom {e['headroom_mib']}   (kept on CPU: {e['weights_cpu_mib']} MiB)")
+    print(f"  KV cache ({e['kv_type']}): {e['kv_bytes_per_token'] / 1024:.1f} KiB per token")
+    print(f"  => about {e['max_ctx']:,} tokens of context fit in {vram} MiB"
+          + (f" (model max {e['ctx_max']:,})" if e["ctx_max"] else ""))
+    for p in r.profiles.values():
+        mark = "ok" if p.ctx <= e["max_ctx"] else "over (needs offload flags or a smaller KV type)"
+        extra = "  [profile adds flags: " + " ".join(p.flags) + "]" if p.flags else ""
+        print(f"  profile {p.name:<8} {p.ctx:>9,}  {mark}{extra}")
+    print("  estimate only: confirm with a real start (hangar up, then hangar log).")
+
+
+def cmd_serve(a):
+    proxy.serve(a.port)
+
+
+def cmd_hold(a):
+    proxy.set_hold(a.model, a.cmd == "hold")
+    print(("holding " if a.cmd == "hold" else "released ") + a.model)
+
+
+def cmd_doctor(a):
+    ok = True
+    for tool, why in (("nvidia-smi", "NVIDIA driver"), ("git", "engine builds"), ("cmake", "engine builds"),
+                      ("nvcc", "CUDA toolkit for builds")):
+        found = shutil.which(tool)
+        print(f"{'ok ' if found else 'MISSING'} {tool:<11} ({why})")
+        ok &= bool(found) or tool == "nvcc"
+    for g in gpu.gpus():
+        print(f"ok  GPU {g.index}: {g.name}, {g.total_mib} MiB, sm{g.cc.replace('.', '')}, {g.power_limit_w:.0f} W")
+    for n in config.recipe_names():
+        try:
+            config.recipe(n)
+            print(f"ok  recipe {n}")
+        except config.ConfigError as e:
+            ok = False
+            print(f"BAD recipe {n}: {e}")
+    if shutil.which("nvcc"):
+        print(subprocess.run(["nvcc", "--version"], capture_output=True, text=True).stdout.strip().splitlines()[-1])
+    sys.exit(0 if ok else 1)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="hangar", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="cmd", required=True)
+    s.add_parser("ls").set_defaults(f=cmd_ls)
+    x = s.add_parser("setup"); x.add_argument("model"); x.set_defaults(f=cmd_setup)
+    x = s.add_parser("up"); x.add_argument("model"); x.add_argument("profile", nargs="?"); x.add_argument("--gpu")
+    x.set_defaults(f=cmd_up)
+    x = s.add_parser("down"); x.add_argument("model"); x.set_defaults(f=cmd_down)
+    s.add_parser("status").set_defaults(f=cmd_status)
+    x = s.add_parser("log"); x.add_argument("model"); x.set_defaults(f=cmd_log)
+    x = s.add_parser("fit"); x.add_argument("model"); x.add_argument("--vram", type=int)
+    x.add_argument("--kv", choices=sorted(fit.KV_BYTES)); x.add_argument("--slots", type=int, default=1)
+    x.add_argument("--headroom", type=int, default=bays.HEADROOM_MIB); x.set_defaults(f=cmd_fit)
+    x = s.add_parser("serve"); x.add_argument("--port", type=int, default=8081); x.set_defaults(f=cmd_serve)
+    for c in ("hold", "release"):
+        x = s.add_parser(c); x.add_argument("model"); x.set_defaults(f=cmd_hold)
+    s.add_parser("doctor").set_defaults(f=cmd_doctor)
+    a = p.parse_args(argv)
+    try:
+        a.f(a)
+    except (config.ConfigError, RuntimeError) as e:
+        sys.exit(f"hangar: {e}")
+
+
+if __name__ == "__main__":
+    main()

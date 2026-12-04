@@ -1,0 +1,10 @@
+# llamAmpere: a llama.cpp fork tuned for Ampere cards (RTX 30xx), with 24 GB presets and a fast drafter path.
+name = "llamampere"
+repo = "https://github.com/JakeATX/llamAmpere.git"
+binary = "build/bin/llama-server"
+configure = ["cmake", "-S", "{src}", "-B", "{src}/build", "-DCMAKE_BUILD_TYPE=Release", "-DGGML_CUDA=ON",
+             "-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}", "-DLLAMA_BUILD_BORINGSSL=ON"]
+build = ["cmake", "--build", "{src}/build", "-j", "{jobs}", "--target", "llama-server"]
+server = ["-m", "{file:model}", "-c", "{ctx}", "--host", "127.0.0.1", "--port", "{port}", "--alias", "{name}"]
+health = "/health"
+api_key_env = "LLAMA_API_KEY"   # the bay's port then refuses requests without the key

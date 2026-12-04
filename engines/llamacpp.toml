@@ -1,0 +1,11 @@
+# Mainline llama.cpp. Recipes pin the commit; hangar builds each commit once into work/engines/llamacpp-<commit>/.
+name = "llamacpp"
+repo = "https://github.com/ggml-org/llama.cpp.git"
+binary = "build/bin/llama-server"
+configure = ["cmake", "-S", "{src}", "-B", "{src}/build", "-DCMAKE_BUILD_TYPE=Release", "-DGGML_CUDA=ON",
+             "-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}", "-DBUILD_SHARED_LIBS=OFF"]
+build = ["cmake", "--build", "{src}/build", "-j", "{jobs}", "--target", "llama-server"]
+# How hangar starts it. {file:<role>} is a recipe file, {ctx} the context in tokens.
+server = ["-m", "{file:model}", "-c", "{ctx}", "--host", "127.0.0.1", "--port", "{port}", "--alias", "{name}"]
+health = "/health"
+api_key_env = "LLAMA_API_KEY"   # the bay's port then refuses requests without the key

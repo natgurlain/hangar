@@ -1,0 +1,35 @@
+# Inkling 2 Mini (Thinking Machines, Apache 2.0): 26B MoE, 3.4B active, text + images.
+# Measured on one RTX 3090 at 350 W: github.com/natgurlain/inkling-3090
+name = "inkling-2-mini"
+engine = "llamampere"
+commit = "b9c80bd8d0e8c9d30ff4fddf6082fc4cebce60eb"   # llamAmpere v0.7.5 (the measured one)
+min_vram_mib = 23000
+env = { LLAMA_LEAN_PROMPT = "0" }
+
+[files]
+model  = { hf = "jakeatx/Inkling-2-Mini-ATX-GGUF", rev = "63cb9b4db9a9b03669b9d04b736b53bb06bb7c97", path = "Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf", sha256 = "866b518988bb4ef349521cb0557694c562e4d4b6df193b3f05130fa1c2f4f4c4" }
+draft  = { hf = "jakeatx/Inkling-2-Mini-ATX-GGUF", rev = "63cb9b4db9a9b03669b9d04b736b53bb06bb7c97", path = "Inkling-2-Mini-ATX-Drafter-Q8_0.gguf", sha256 = "34075fcacd5b93f74c2e5ab7f31ac64de1f7a7d1c14183b9d4a51e557ea45dd2" }
+mmproj = { hf = "jakeatx/Inkling-2-Mini-ATX-GGUF", rev = "63cb9b4db9a9b03669b9d04b736b53bb06bb7c97", path = "mmproj-Inkling-2-Mini-Q8_0.gguf", sha256 = "efbc56529a00e805d9cfb0ef9c43e68150bb8746f33d48b89ed28d50013c2ef8" }
+# Thinking Machines' template (via maya-inkling-mini): the one that turns thinking off properly.
+template = { url = "https://raw.githubusercontent.com/alesha-pro/maya-inkling-mini/27daec5e608aa59dab45184e82a1f0611ea7c1aa/tools/ik2/chat_template.jinja", sha256 = "e9cfd8e75d1272633c2e72b3cc76e99567e2bc8912b960483aed483ad35d54c7" }
+
+[serve]
+# --preset 24ink is llamAmpere's 24 GB tuning; the vision encoder runs on the CPU so 384K fits.
+flags = ["--preset", "24ink", "-md", "{file:draft}", "--mmproj", "{file:mmproj}", "--no-mmproj-offload",
+         "--override-kv", "inkling2_loop.context_length=int:{ctx}", "--jinja", "--chat-template-file", "{file:template}"]
+default_profile = "384k"
+
+[profiles.256k]
+ctx = 262144
+flags = ["--spec-copy-first", "64"]          # copy-first drafting only fits up to 256K
+[profiles.384k]
+ctx = 393216                                 # the most that fits fully on a 24 GB card
+[profiles.512k]
+ctx = 524288
+flags = ["--n-cpu-moe", "2", "-fit", "off"]  # experts of layers 0-1 in system RAM
+[profiles.1m]
+ctx = 1048576
+flags = ["--n-cpu-moe", "6", "-fit", "off", "--spec-type", "none"]   # no drafter: its cache won't fit
+
+[fit]
+full_attn_every = 1
