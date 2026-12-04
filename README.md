@@ -121,7 +121,9 @@ It's an estimate, because engines add buffers of their own. Use it to choose a p
   agents, against 94–96 with two slots, and two slots also cut context to 128K.
 * **Drafters depend on context.** Copy-first drafting fits only up to 256K on 24 GB. At 1M, Inkling runs without a
   drafter. Drafting speeds up code about 1.3–1.5× and edits about 2×, and makes prose 6–13% slower.
-* **Engines are built for your card**: `CMAKE_CUDA_ARCHITECTURES` comes from `nvidia-smi` (sm86 on a 3090).
+* **Engines are built for your card**: `CMAKE_CUDA_ARCHITECTURES` comes from `nvidia-smi` (sm86 on a 3090). Set
+  `HANGAR_CUDA_ARCH=86` to build while the driver is unavailable, for example after a driver update that needs a
+  reboot (`hangar doctor` reports that case).
 * `status` shows each card's power limit. Benchmark numbers mean little without it.
 
 ## Remote GPU box

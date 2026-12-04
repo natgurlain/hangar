@@ -45,10 +45,27 @@ def gpus():
     return out
 
 
+def problem():
+    """nvidia-smi's own error if it can't talk to the driver (e.g. after a driver update without a reboot), else ''."""
+    if os.environ.get("HANGAR_FAKE_GPUS") is not None:
+        return ""
+    try:
+        r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError) as e:
+        return str(e)
+    return "" if r.returncode == 0 else (r.stdout + r.stderr).strip()
+
+
 def cuda_arch():
-    """CMake CUDA arch for the cards present (e.g. 86 for a 3090), or 'native'."""
+    """CMake CUDA arch for the cards present (e.g. 86 for a 3090). HANGAR_CUDA_ARCH overrides it, e.g. to build
+    while the driver is unavailable."""
+    if arch := os.environ.get("HANGAR_CUDA_ARCH"):
+        return arch
     caps = sorted({g.cc.replace(".", "") for g in gpus() if g.cc})
-    return ";".join(caps) if caps else "native"
+    if not caps:
+        raise SystemExit(f"can't detect the GPU's CUDA arch ({problem() or 'no GPU found'}); "
+                         f"set HANGAR_CUDA_ARCH, e.g. 86 for an RTX 3090")
+    return ";".join(caps)
 
 
 def wait_free(indexes, max_used_mib, timeout_s=120, poll_s=2):

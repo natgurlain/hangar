@@ -105,6 +105,10 @@ def cmd_doctor(a):
         found = shutil.which(tool)
         print(f"{'ok ' if found else 'MISSING'} {tool:<11} ({why})")
         ok &= bool(found) or tool == "nvcc"
+    if err := gpu.problem():
+        ok = False
+        hint = " (driver updated without a reboot: reboot, or reload the nvidia modules)" if "mismatch" in err else ""
+        print(f"BAD nvidia-smi: {err.splitlines()[0]}{hint}")
     for g in gpu.gpus():
         print(f"ok  GPU {g.index}: {g.name}, {g.total_mib} MiB, sm{g.cc.replace('.', '')}, {g.power_limit_w:.0f} W")
     for n in config.recipe_names():
