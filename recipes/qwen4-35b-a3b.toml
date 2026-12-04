@@ -1,38 +1,60 @@
-# Qwen4-35B-A3B (Qwen, Apache 2.0): 35B MoE with 3B active, plus a 20B n-gram "engram" table and an MTP head.
-# Hybrid attention: 3 of every 4 layers are linear attention, so the KV cache is small.
-# UD-IQ4_XS is Unsloth's pick for 24 GB: part 1 (20.5 GB, model + MTP) goes on the GPU,
-# part 2 (11.5 GB) is the engram, read from RAM/SSD on demand (-ot per_layer_token_embd=CPU).
-# STATUS: not yet measured on a 3090. Profiles are estimates until `hangar fit` is checked against a real start.
+# Qwen4-35B-A3B (Qwen, Apache 2.0) on Strata's qwen4-opt fork: every expert in VRAM, the 20B engram in RAM,
+# native MTP drafting with a 40.5K English draft vocabulary, images on a CPU encoder.
+# Measured on an RTX 3090, 256k, thinking off, 512-token answers, median of 6:
+#   293.8 tok/s code / 251.1 prose (MTP on); 186.0 / 185.4 with every drafter off; 24.0 GB VRAM.
+#   512k (expert cache auto, 8,174 of 10,240 experts in VRAM): 246.0 / 195.0.
+# The mainline llama.cpp build of the same files is `qwen4-35b-a3b-llamacpp`.
 name = "qwen4-35b-a3b"
-engine = "llamacpp"
-commit = "731c011799cf4944c5655e333ff055c5b6a29902"   # v1.1.1 (Qwen4 support: ggml-org/llama.cpp#33626)
+store = "qwen4-35b-a3b"
+engine = "strata"
+commit = "a8f45982ba0c63d767e16536334919e94bac1e0b"   # alesha-pro/Strata qwen4-opt
 min_vram_mib = 23000
 
 [files]
 model  = { hf = "unsloth/Qwen4-35B-A3B-GGUF", rev = "85a51187d937d87d799be9a10fa30732ee31432c", path = "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", sha256 = "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c" }
 engram = { hf = "unsloth/Qwen4-35B-A3B-GGUF", rev = "85a51187d937d87d799be9a10fa30732ee31432c", path = "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" }
-mmproj = { hf = "unsloth/Qwen4-35B-A3B-GGUF", rev = "85a51187d937d87d799be9a10fa30732ee31432c", path = "mmproj-BF16.gguf", sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e" }
+mtp    = { hf = "unsloth/Qwen4-35B-A3B-GGUF", rev = "85a51187d937d87d799be9a10fa30732ee31432c", path = "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", sha256 = "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89" }
+mmproj = { hf = "unsloth/Qwen4-35B-A3B-GGUF", rev = "85a51187d937d87d799be9a10fa30732ee31432c", path = "mmproj-F16.gguf", sha256 = "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6" }
+
+# Strata reads its own formats. `hangar setup` makes them once, in the store, after the downloads.
+[[prepare]]   # the 40-layer trunk, without the in-file MTP layer
+out = "strata/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf"
+cmd = ["{python}", "-I", "{src}/terminal/tools/qwen4_split_gguf.py", "--gguf", "{file:model}", "--out", "{out}"]
+
+[[prepare]]   # the dense weights; --compat-bf16 rounds the small Q8_0 tensors the packer can't take as they are
+out = "strata/pack-trunk40"
+cmd = ["{python}", "-I", "{src}/terminal/tools/iq_pack.py", "--gguf", "{dir}/strata/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf",
+       "--out", "{out}", "--compat-bf16"]
+
+[[prepare]]   # the order experts fill the VRAM cache
+out = "strata/expert-profile-40x256.bin"
+cmd = ["{python}", "-I", "{hangar}/tools/strata_expert_profile.py", "--strata", "{src}", "--layers", "40",
+       "--experts", "256", "--out", "{out}"]
+
+[[prepare]]   # the MTP draft layer, experts as Q4_0
+out = "strata/rt-q4_0-dvocab"
+cmd = ["{python}", "-I", "{src}/terminal/tools/qwen4_mtp_rt.py", "--gguf", "{file:mtp}", "--out", "{out}",
+       "--experts", "q4_0"]
+
+[[prepare]]   # Strata's 40.5K English + code draft vocabulary
+out = "strata/rt-q4_0-dvocab/draft_vocab.bin"
+cmd = ["cp", "{src}/terminal/data/draft_vocab_en.bin", "{out}"]
 
 [serve]
-flags = ["--load-mode", "mmap", "--lazy-mode", "on", "-ot", "per_layer_token_embd=CPU",
-         "--spec-type", "draft-mtp", "--spec-draft-n-max", "2",
-         "--mmproj", "{file:mmproj}", "--no-mmproj-offload",
-         "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0", "--jinja",
-         "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"]
-default_profile = "128k"
+flags = ["--pack", "{dir}/strata/pack-trunk40", "--native", "{dir}/strata/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf",
+         "--ple-gguf", "{file:engram}", "--ple-io", "ram", "--kv", "int8", "--vram-reserve-mib", "64",
+         "--expert-profile", "{dir}/strata/expert-profile-40x256.bin",
+         "--mtp", "{dir}/strata/rt-q4_0-dvocab", "--mtp-hnorm", "stream", "--mtp-q4", "all",
+         "--spec", "4", "--spec-min-p", "0.35", "--prefill", "512", "--vision"]
+default_profile = "256k"
 
-[profiles.64k]
-ctx = 65536
-[profiles.128k]
-ctx = 131072
+[serve.config]
+tokenizer = "{dir}/strata/pack-trunk40/tokenizer"
+vision = { exe = "{src}/build-vision/bin/strata-vision", mmproj = "{file:mmproj}", model = "{file:model}" }
+
 [profiles.256k]
 ctx = 262144
-flags = ["--n-cpu-moe", "8"]                 # 8 expert layers to RAM: 4 ran out of VRAM for the MTP context (measured, RTX 3090)
-[profiles.nothink]
-ctx = 131072
-flags = ["--reasoning", "off", "--temp", "0.7", "--top-p", "0.8", "--presence-penalty", "1.5"]
-
-[fit]
-full_attn_every = 4
-cpu_tensors = ["per_layer_token_embd"]       # the engram stays off the GPU
-kv_type = "q8_0"
+flags = ["--expert-cache", "10240"]          # all 40 x 256 experts in VRAM
+[profiles.512k]
+ctx = 524288
+flags = ["--expert-cache", "auto"]           # the cache takes what the larger KV leaves: decode ~16-22% slower

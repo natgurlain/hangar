@@ -192,13 +192,49 @@ def build_engine(eng, commit, log=print):
     subprocess.run(["git", "-C", str(src), "fetch", "-q", "origin", commit], check=False)
     subprocess.run(["git", "-C", str(src), "checkout", "-q", "--detach", commit, "--"], check=True)
     values = {"src": str(src), "cuda_arch": gpu.cuda_arch(), "jobs": str(os.cpu_count() or 4)}
-    for step in (eng.configure, eng.build):
-        if step:
-            cmd = config.expand(step, values)
-            log("run   " + " ".join(cmd))
-            subprocess.run(cmd, check=True)
+    for step in eng.steps:
+        cmd = config.expand(step, values)
+        log("run   " + " ".join(cmd))
+        subprocess.run(cmd, check=True, cwd=src, env=_build_env())
     marker.write_text(commit)
     return src
+
+
+def _build_env():
+    """The environment for build and prepare steps: CUDA's bin on PATH if it isn't already (nvcc for CMake)."""
+    env = dict(os.environ)
+    cuda = "/usr/local/cuda/bin"
+    if not shutil.which("nvcc") and os.path.isdir(cuda):
+        env["PATH"] = cuda + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def prepare(r, eng, log=print):
+    """Run the recipe's [[prepare]] steps. A step reruns when its output is missing or its command changed: the
+    output's `.ok` marker holds the hash of the command that made it."""
+    base = r.model_dir().resolve()
+    for st in r.prepare:
+        out = (base / st.out).resolve()
+        if base not in out.parents:
+            raise SystemExit(f"{r.name}: prepare out {st.out} is outside {base}")
+        cmd = config.expand(st.cmd, config.values(r, eng, out=str(out)))
+        digest = hashlib.sha256(json.dumps(cmd).encode()).hexdigest()
+        ok = out.with_name(out.name + ".ok")
+        if out.exists() and ok.exists() and ok.read_text().strip() == digest:
+            log(f"ok    {st.out}")
+            continue
+        ok.unlink(missing_ok=True)
+        if out.is_dir() and not out.is_symlink():
+            shutil.rmtree(out)
+        elif out.exists() or out.is_symlink():
+            out.unlink()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        log("run   " + " ".join(cmd))
+        src = eng.src(r.commit)
+        subprocess.run(cmd, check=True, cwd=src if src.is_dir() else base, env=_build_env())
+        if not out.exists():
+            raise SystemExit(f"{r.name}: step finished but {st.out} is missing")
+        ok.write_text(digest)
 
 
 def setup(recipe_name, log=print):
@@ -209,5 +245,6 @@ def setup(recipe_name, log=print):
     if not eng.command:
         build_engine(eng, r.commit, log)
     for spec in r.files.values():
-        fetch(spec, r.name, log)
+        fetch(spec, r.store, log)
+    prepare(r, eng, log)
     log(f"ready: hangar up {r.name}")

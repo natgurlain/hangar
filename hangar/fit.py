@@ -61,7 +61,7 @@ def model_shape(meta, fit_cfg):
 
 
 def estimate(recipe, vram_mib, headroom_mib=768, compute_mib=None, kv_type=None, slots=1):
-    files = {role: gguf.split_parts(spec.local(recipe.name)) for role, spec in recipe.files.items()
+    files = {role: gguf.split_parts(spec.local(recipe.store or recipe.name)) for role, spec in recipe.files.items()
              if (spec.path or spec.url).endswith(".gguf")}
     if "model" not in files:
         raise config.ConfigError(f"{recipe.name}: no GGUF 'model' file")

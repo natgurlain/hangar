@@ -102,13 +102,23 @@ def pick_gpus(recipe, free=()):
 
 
 def argv(recipe, profile, eng, port):
-    files = {f"file:{role}": str(spec.local(recipe.name)) for role, spec in recipe.files.items()}
-    values = {"ctx": profile.ctx, "port": port, "name": recipe.name, **files}
+    values = config.values(recipe, eng, ctx=profile.ctx, port=port)
     if eng.command:
         base = list(eng.command)
     else:
         base = [str(eng.src(recipe.commit) / eng.binary)]
-    return base + config.expand(eng.server + recipe.flags + profile.flags, values)
+    flags = config.expand(recipe.flags + profile.flags, values)
+    if not eng.config:
+        return base + config.expand(eng.server, values) + flags
+    # The server reads a JSON config: the flags go into it, and its path into the command line.
+    cfg = config.expand_json(config.merge(eng.config, recipe.engine_config), values, flags)
+    cfg_dir = run_dir() / "config"          # not run/*.json: those are bay state files
+    cfg_dir.mkdir(exist_ok=True)
+    path = cfg_dir / f"{recipe.name}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2))
+    tmp.replace(path)
+    return base + config.expand(eng.server, {**values, "engine_config": str(path)})
 
 
 def _save(state):
@@ -145,8 +155,11 @@ def up(name, profile_name=None, gpus=None, wait_s=900, log=print):
         if not binary.exists():
             raise RuntimeError(f"{eng.name} not built: hangar setup {name}")
     for spec in r.files.values():
-        if not spec.local(r.name).exists():
+        if not spec.local(r.store).exists():
             raise RuntimeError(f"{spec.role} not downloaded: hangar setup {name}")
+    for st in r.prepare:
+        if not (r.model_dir() / (st.out + ".ok")).exists():
+            raise RuntimeError(f"{st.out} not prepared: hangar setup {name}")
     gpus = gpus if gpus is not None else pick_gpus(r)
     if not gpus:
         raise RuntimeError(f"no free GPU for {name} (needs {r.gpus} card(s) with {r.min_vram_mib} MiB); "
@@ -167,8 +180,9 @@ def up(name, profile_name=None, gpus=None, wait_s=900, log=print):
         lf.write(f"\n=== {time.strftime('%F %T')} hangar up {name} [{prof.name}] gpu {gpus} port {port}\n"
                  f"{' '.join(cmd)}\n".encode())
         lf.flush()
+        cwd = None if eng.command else eng.src(r.commit)
         p = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env,
-                             start_new_session=True)
+                             start_new_session=True, cwd=cwd)
     st = _proc_stat(p.pid)
     state = dict(recipe=name, profile=prof.name, ctx=prof.ctx, pid=p.pid, proc_start=st[1] if st else None,
                  port=port, gpus=gpus, engine=eng.name, commit=r.commit, started=time.time(), log=str(logf),

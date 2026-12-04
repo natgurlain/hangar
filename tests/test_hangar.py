@@ -287,6 +287,86 @@ class TestBaysAndProxy(Env):
         self.assertIn("not free", str(cm.exception))
 
 
+class TestPrepareAndConfigEngines(Env):
+    """Engines configured by a JSON file (Strata), [[prepare]] steps, and recipes sharing a store."""
+
+    COUNT = ("import pathlib, sys; out = pathlib.Path(sys.argv[1]); c = pathlib.Path(sys.argv[2]); "
+             "c.write_text(str(int(c.read_text() or 0) + 1) if c.exists() else '1'); out.write_text(sys.argv[3])")
+
+    def write(self, name, top="", tail=""):
+        """A recipe with extra top-level keys and trailing tables; its model file exists in its store."""
+        (config.RECIPES / f"{name}.toml").write_text(
+            f'name = "{name}"\nengine = "fake"\ncommit = "abcdef1"\n{top}'
+            f'[files]\nmodel = {{ url = "https://example.invalid/{name}.gguf", sha256 = "{SHA0}" }}\n'
+            f'[profiles.default]\nctx = 4096\n{tail}')
+        r = config.recipe(name)
+        p = r.files["model"].local(r.store)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x")
+        return r
+
+    def prep_recipe(self, tag="a"):
+        counter = self.tmp / "runs"
+        r = self.write("prep", 'store = "shared"\n',
+                       f'[[prepare]]\nout = "derived/thing.bin"\n'
+                       f'cmd = [{json.dumps(sys.executable)}, "-c", {json.dumps(self.COUNT)}, "{{out}}", '
+                       f'{json.dumps(str(counter))}, "{tag}"]\n')
+        return r, counter
+
+    def test_prepare_runs_once_and_again_when_the_command_changes(self):
+        r, counter = self.prep_recipe("a")
+        eng = config.engines()["fake"]
+        setup.prepare(r, eng, log=lambda *a: None)
+        setup.prepare(r, eng, log=lambda *a: None)
+        out = r.model_dir() / "derived" / "thing.bin"
+        self.assertEqual((counter.read_text(), out.read_text()), ("1", "a"))
+        r, _ = self.prep_recipe("b")
+        setup.prepare(r, eng, log=lambda *a: None)
+        self.assertEqual((counter.read_text(), out.read_text()), ("2", "b"))
+        out.unlink()                       # a missing output is made again even with its marker present
+        setup.prepare(r, eng, log=lambda *a: None)
+        self.assertEqual(counter.read_text(), "3")
+
+    def test_up_refuses_an_unprepared_recipe(self):
+        self.prep_recipe()
+        with self.assertRaisesRegex(RuntimeError, "not prepared"):
+            bays.up("prep", log=lambda *a: None)
+
+    def test_prepare_out_must_stay_in_the_store(self):
+        with self.assertRaisesRegex(config.ConfigError, "relative out inside the store"):
+            self.write("esc", tail='[[prepare]]\nout = "../elsewhere"\ncmd = ["true"]\n')
+
+    def test_recipes_share_a_store(self):
+        a = self.write("one", 'store = "same"\n')
+        b = self.write("two", 'store = "same"\n')
+        self.assertEqual(a.files["model"].local(a.store).parent, b.files["model"].local(b.store).parent)
+        self.assertEqual(a.model_dir().name, "same")
+
+    def test_json_config_engine_gets_flags_in_its_config(self):
+        (config.ENGINES / "cfg.toml").write_text(
+            'name = "cfg"\ncommand = ["server"]\n'
+            'server = ["--config", "{engine_config}", "--port", "{port}"]\n'
+            '[config]\nexe = "{src}/bin/engine"\nargs = ["--max-context", "{ctx}", "{args}"]\nmodel_name = "{name}"\n')
+        self.write("jc", tail='')
+        p = config.RECIPES / "jc.toml"
+        s = p.read_text().replace('engine = "fake"', 'engine = "cfg"')
+        s = s.replace("[files]", '[serve]\nflags = ["--weights", "{file:model}"]\n'
+                                 '[serve.config]\ntokenizer = "{dir}/tok"\n[files]', 1)
+        p.write_text(s)
+        r = config.recipe("jc")
+        eng = config.engines()["cfg"]
+        argv = bays.argv(r, r.profile(), eng, 18123)
+        self.assertEqual(argv[:2], ["server", "--config"])
+        self.assertEqual(argv[3:], ["--port", "18123"])
+        cfg = json.loads(Path(argv[2]).read_text())
+        self.assertEqual(cfg["args"], ["--max-context", str(r.profile().ctx), "--weights",
+                                       str(r.files["model"].local(r.store))])
+        self.assertEqual(cfg["model_name"], "jc")
+        self.assertEqual(cfg["tokenizer"], str(r.model_dir() / "tok"))
+        self.assertTrue(cfg["exe"].endswith("/bin/engine"))
+        self.assertEqual(bays.bays(), [])     # the config file is not mistaken for a bay
+
+
 class RangeServer(SimpleHTTPRequestHandler):
     """Serves DATA with Range support; the first CUT responses stop after HALF the bytes they promised."""
     DATA, CUT, HALF, ranges = b"", 0, 0, []

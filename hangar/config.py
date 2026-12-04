@@ -24,12 +24,14 @@ class Engine:
     name: str
     repo: str
     binary: str
-    configure: list
-    build: list
+    steps: list             # build commands, run in order inside the source tree
     server: list
     health: str = "/health"
     api_key_env: str = ""   # env var the server reads its API key from; hangar sets a random one per bay
     command: list = field(default_factory=list)  # tests/dev: run this instead of a built binary
+    # For servers configured by a JSON file instead of flags: a template hangar fills and writes per bay, passed as
+    # {engine_config}. A list item "{args}" becomes the recipe's and profile's flags.
+    config: dict = field(default_factory=dict)
 
     def src(self, commit):
         return HOME / "engines" / f"{self.name}-{commit[:12]}"
@@ -49,10 +51,17 @@ class FileSpec:
             return self.url
         return f"https://huggingface.co/{self.hf}/resolve/{self.rev}/{self.path}"
 
-    def local(self, recipe):
+    def local(self, store):
         # Keep the upstream file name: split GGUFs must sit side by side under their own names.
         name = Path(self.path or self.url.split("?")[0]).name
-        return HOME / "models" / recipe / name
+        return HOME / "models" / store / name
+
+
+@dataclass
+class Prepare:
+    """A step `hangar setup` runs after the downloads: builds `out` (a file or folder in the model's store)."""
+    out: str
+    cmd: list
 
 
 @dataclass
@@ -75,6 +84,12 @@ class Recipe:
     gpus: int = 1
     min_vram_mib: int = 0
     fit: dict = field(default_factory=dict)
+    store: str = ""          # models/<store>/: recipes of the same model share their downloads
+    prepare: list = field(default_factory=list)
+    engine_config: dict = field(default_factory=dict)   # [serve.config], merged over the engine's template
+
+    def model_dir(self):
+        return HOME / "models" / (self.store or self.name)
 
     def profile(self, name=None):
         name = name or self.default_profile
@@ -94,10 +109,10 @@ def engines():
     out = {}
     for p in sorted(ENGINES.glob("*.toml")):
         d = _load(p)
-        e = Engine(name=d["name"], repo=d.get("repo", ""), binary=d.get("binary", ""),
-                   configure=d.get("configure", []), build=d.get("build", []), server=d["server"],
-                   health=d.get("health", "/health"), api_key_env=d.get("api_key_env", ""),
-                   command=d.get("command", []))
+        steps = d.get("steps") or [s for s in (d.get("configure"), d.get("build")) if s]
+        e = Engine(name=d["name"], repo=d.get("repo", ""), binary=d.get("binary", ""), steps=steps,
+                   server=d["server"], health=d.get("health", "/health"), api_key_env=d.get("api_key_env", ""),
+                   command=d.get("command", []), config=d.get("config", {}))
         if e.repo and not e.repo.startswith("https://"):
             raise ConfigError(f"{p}: repo must be an https URL")
         out[e.name] = e
@@ -132,15 +147,59 @@ def recipe(name):
     if not profiles:
         raise ConfigError(f"{name}: needs at least one [profiles.*]")
     default = serve.get("default_profile") or next(iter(profiles))
+    store = d.get("store", name)
+    if not NAME_RX.match(store):
+        raise ConfigError(f"{name}: bad store name {store!r}")
+    prepare = []
+    for i, st in enumerate(d.get("prepare", [])):
+        out = str(st.get("out", ""))
+        if not out or out.startswith("/") or ".." in Path(out).parts or not st.get("cmd"):
+            raise ConfigError(f"{name}: prepare step {i + 1} needs cmd and a relative out inside the store")
+        prepare.append(Prepare(out=out, cmd=[str(a) for a in st["cmd"]]))
     r = Recipe(name=name, engine=d["engine"], commit=d["commit"], files=files, flags=serve.get("flags", []),
                profiles=profiles, default_profile=default, env=env, gpus=int(d.get("gpus", 1)),
-               min_vram_mib=int(d.get("min_vram_mib", 0)), fit=d.get("fit", {}))
+               min_vram_mib=int(d.get("min_vram_mib", 0)), fit=d.get("fit", {}), store=store, prepare=prepare,
+               engine_config=serve.get("config", {}))
     r.profile()  # default must exist
     return r
 
 
 def recipe_names():
     return sorted(p.stem for p in RECIPES.glob("*.toml"))
+
+
+def values(recipe, eng, **extra):
+    """Placeholders every template can use."""
+    src = eng.src(recipe.commit)
+    v = {"name": recipe.name, "src": str(src), "python": str(src / ".venv" / "bin" / "python"),
+         "dir": str(recipe.model_dir()), "hangar": str(ROOT), "run": str(HOME / "run")}
+    v.update({f"file:{role}": str(spec.local(recipe.store or recipe.name)) for role, spec in recipe.files.items()})
+    v.update(extra)
+    return v
+
+
+def expand_json(obj, values, args):
+    """Fill a JSON-style template: every string is expanded; a list item "{args}" becomes the list `args`."""
+    if isinstance(obj, dict):
+        return {k: expand_json(v, values, args) for k, v in obj.items()}
+    if isinstance(obj, list):
+        out = []
+        for a in obj:
+            if a == "{args}":
+                out.extend(args)
+            else:
+                out.append(expand_json(a, values, args))
+        return out
+    if isinstance(obj, str):
+        return expand([obj], values)[0]
+    return obj
+
+
+def merge(base, over):
+    out = dict(base)
+    for k, v in over.items():
+        out[k] = merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
 
 
 def expand(args, values):
