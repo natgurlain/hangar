@@ -46,7 +46,15 @@ class H(BaseHTTPRequestHandler):
         if not self._authed():
             return
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        tag = (body.get("messages") or [{}])[0].get("content", "")
+        log = os.environ.get("FAKE_LOG")
+        if log:                                                     # what reached the engine, and when it finished
+            with open(log, "a") as f:
+                f.write(f"start {tag}\n")
         time.sleep(float(os.environ.get("FAKE_QUEUE_S", 0)))       # waiting behind other requests, like a one-slot engine
+        if log:
+            with open(log, "a") as f:
+                f.write(f"end {tag}\n")
         if os.environ.get("FAKE_POST_STATUS"):
             self.send_error(int(os.environ["FAKE_POST_STATUS"]), "engine says no")
             return

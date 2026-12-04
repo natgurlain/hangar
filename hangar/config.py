@@ -32,6 +32,9 @@ class Engine:
     # For servers configured by a JSON file instead of flags: a template hangar fills and writes per bay, passed as
     # {engine_config}. A list item "{args}" becomes the recipe's and profile's flags.
     config: dict = field(default_factory=dict)
+    # The server runs one request at a time and its own queue is not first come, first served: hangar's proxy sends
+    # it one request at a time, in the order they arrived.
+    serial: bool = False
 
     def src(self, commit):
         return HOME / "engines" / f"{self.name}-{commit[:12]}"
@@ -112,7 +115,8 @@ def engines():
         steps = d.get("steps") or [s for s in (d.get("configure"), d.get("build")) if s]
         e = Engine(name=d["name"], repo=d.get("repo", ""), binary=d.get("binary", ""), steps=steps,
                    server=d["server"], health=d.get("health", "/health"), api_key_env=d.get("api_key_env", ""),
-                   command=d.get("command", []), config=d.get("config", {}))
+                   command=d.get("command", []), config=d.get("config", {}),
+                   serial=bool(d.get("serial", False)))
         if e.repo and not e.repo.startswith("https://"):
             raise ConfigError(f"{p}: repo must be an https URL")
         out[e.name] = e

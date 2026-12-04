@@ -29,6 +29,47 @@ _stopping = set()
 LOCAL = ("127.0.0.1", "localhost", "::1")
 
 
+class Turns:
+    """First come, first served, for a model whose engine runs one request at a time. A request takes a ticket when it
+    arrives and holds its turn until its response has been sent; a request that leaves while it waits still gets its
+    turn and passes it on at once. Not a threading.Lock: the turn can be taken and given back on different threads."""
+
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.next = self.serving = 0
+
+    def ticket(self):
+        with self.cv:
+            self.next += 1
+            return self.next - 1
+
+    def wait(self, t):
+        with self.cv:
+            while self.serving != t:
+                self.cv.wait()
+
+    def done(self):
+        with self.cv:
+            self.serving += 1
+            self.cv.notify_all()
+
+
+_turns = {}
+
+
+def turns(name):
+    """The model's Turns if its engine is serial, else None."""
+    with _inflight_lock:
+        if name not in _turns:
+            try:
+                r = config.recipe(name)
+                serial = config.engines()[r.engine].serial
+            except (KeyError, config.ConfigError):
+                serial = False
+            _turns[name] = Turns() if serial else None
+        return _turns[name]
+
+
 def holds():
     p = config.HOME / "holds.json"
     try:
@@ -87,6 +128,12 @@ def ensure(name, log=print):
                 with _inflight_lock:
                     _stopping.difference_update(v["recipe"] for v in victims)
         return bays.up(name, log=log)
+
+
+class _ClientGone(OSError):
+    def __init__(self, thread):
+        super().__init__("client left while it waited")
+        self.thread = thread
 
 
 def _wants_stream(body):
@@ -179,8 +226,13 @@ class Handler(BaseHTTPRequestHandler):
         self._chunk(b"data: [DONE]\n\n")
         self.wfile.write(b"0\r\n\r\n")
 
-    def _open(self, name, body, start):
-        """Start the model if needed and send the request on: ((response, connection), None) or (None, (code, json))."""
+    def _open(self, name, body, start, turn=None, gone=lambda: False):
+        """Start the model if needed and send the request on: ((response, connection), None) or (None, (code, json)).
+        With a turn (queue, ticket), first wait for it. A client that left (gone()) is not sent on."""
+        if turn:
+            turn[0].wait(turn[1])
+        if gone():
+            return None, (499, {"error": "the client left while it waited"})
         try:
             if start:
                 b = ensure(name, log=lambda m: print(time.strftime("%T"), m, flush=True))
@@ -202,13 +254,13 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
             return None, (502, {"error": f"{name}: {e}"})
 
-    def _open_with_heartbeat(self, name, body, start):
+    def _open_with_heartbeat(self, name, body, start, turn=None):
         """_open for a streaming request. If the engine hasn't answered in HEARTBEAT_S, send the 200 and SSE headers and
         a comment line every HEARTBEAT_S while it waits. Returns (opened, error, headers_sent)."""
         box = {}
 
         def run():
-            r = self._open(name, body, start)
+            r = self._open(name, body, start, turn, gone=lambda: box.get("gone", False))
             with lock:
                 box["r"] = r
                 if box.get("gone") and r[0]:       # the client left while it waited: don't keep the engine busy
@@ -219,7 +271,7 @@ class Handler(BaseHTTPRequestHandler):
         t.start()
         t.join(HEARTBEAT_S)
         if not t.is_alive():
-            return (*box["r"], False)
+            return (*box["r"], False, None)
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -234,8 +286,8 @@ class Handler(BaseHTTPRequestHandler):
                 box["gone"] = True
                 if box.get("r") and box["r"][0]:
                     box["r"][0][1].close()
-            raise
-        return (*box["r"], True)
+            raise _ClientGone(t) from None
+        return (*box["r"], True, None)
 
     def _forward(self, name, body, start=True):
         if name not in config.recipe_names():
@@ -243,11 +295,14 @@ class Handler(BaseHTTPRequestHandler):
         with _inflight_lock:
             _inflight[name] = _inflight.get(name, 0) + 1
         sent = False
+        q = turns(name) if start else None      # GETs (/props) don't run inference: they don't queue
+        turn = (q, q.ticket()) if q else None
+        waiter = None
         try:
             if start and _wants_stream(body):
-                opened, err, sent = self._open_with_heartbeat(name, body, start)
+                opened, err, sent, waiter = self._open_with_heartbeat(name, body, start, turn)
             else:
-                opened, err = self._open(name, body, start)
+                opened, err = self._open(name, body, start, turn)
             if err:
                 if sent:
                     return self._sse_error(err[0], err[1]["error"])
@@ -269,10 +324,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._chunk(chunk)
             self.wfile.write(b"0\r\n\r\n")
             conn.close()
+        except _ClientGone as e:     # left while it waited: its turn passes on once the waiting thread has run
+            self.close_connection = True
+            waiter = e.thread
         except OSError:
             if sent:                 # engine or client went away mid-stream: end the response
                 self.close_connection = True
         finally:
+            if turn:
+                if waiter is not None:
+                    threading.Thread(target=lambda: (waiter.join(), q.done()), daemon=True).start()
+                else:
+                    q.done()
             with _inflight_lock:
                 if _inflight.get(name):
                     _inflight[name] -= 1

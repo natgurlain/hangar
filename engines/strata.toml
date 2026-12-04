@@ -17,6 +17,8 @@ server = ["{src}/terminal/serve/server.py", "--engine", "strata", "--config", "{
           "--host", "127.0.0.1", "--port", "{port}"]
 health = "/health"
 api_key_env = "STRATA_API_KEY"
+# One request at a time, and server.py's queue is a lock that waiting requests poll, not first come, first served.
+serial = true
 
 # server.py reads the engine's command line from this JSON file. "{args}" is the recipe's and profile's flags.
 [config]

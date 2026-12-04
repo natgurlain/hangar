@@ -50,6 +50,10 @@ from disk.
 | `hold <model>` / `release <model>` | keeps a model from being swapped out, e.g. during a long agent run |
 | `doctor` | checks tools, GPUs and recipes |
 
+Several agents can share one model. For an engine that runs one request at a time (`serial = true`, e.g. Strata),
+the proxy sends requests on one at a time, first come first served. A streaming request that waits longer than 15 s
+gets its response headers and a keepalive comment every 15 s, so clients don't time out while it waits its turn.
+
 `/v1/models` lists every recipe as `up` or `parked`. Engine endpoints such as `/props` pass through: name the model
 with `?model=`, or leave it out when only one model is up. GET requests never start a model; only a POST does.
 

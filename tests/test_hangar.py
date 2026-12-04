@@ -61,6 +61,7 @@ class Env(unittest.TestCase):
         os.environ["HANGAR_FAKE_GPUS"] = "24576:0"
         os.environ["HANGAR_FREE_TIMEOUT"] = "2"
         os.environ.pop("FAKE_START_S", None)
+        proxy._turns.clear()
         (config.ENGINES / "fake.toml").write_text(
             'name = "fake"\napi_key_env = "FAKE_API_KEY"\n'
             f'command = [{json.dumps(sys.executable)}, {json.dumps(str(ROOT / "tests" / "fake_engine.py"))}]\n'
@@ -241,6 +242,53 @@ class TestBaysAndProxy(Env):
         self.assertEqual(st, 200)
         self.assertIn('"error"', txt)
         self.assertIn('"code": 503', txt)
+
+    def test_a_serial_engine_gets_one_request_at_a_time_in_arrival_order(self):
+        """Strata's own queue is a lock its waiting requests poll: for a serial engine the proxy sends requests on one
+        at a time, first come first served, so an agent's request can't lose its turn to newer ones."""
+        (config.ENGINES / "fake.toml").write_text((config.ENGINES / "fake.toml").read_text() + "serial = true\n")
+        self.recipe("a")
+        log = self.tmp / "engine.log"
+        os.environ.update(FAKE_QUEUE_S="0.2", FAKE_LOG=str(log))
+        self.addCleanup(os.environ.pop, "FAKE_QUEUE_S", None)
+        self.addCleanup(os.environ.pop, "FAKE_LOG", None)
+        port = self.start_proxy()
+        self.call(port, "a", stream=False)                       # up
+        log.write_text("")
+        out = []
+
+        def send(i):
+            st, _ = self.call(port, "a", stream=False,
+                              body=json.dumps({"model": "a", "messages": [{"role": "user", "content": f"r{i}"}]}))
+            out.append(st)
+
+        ts = []
+        for i in range(5):
+            ts.append(threading.Thread(target=send, args=(i,)))
+            ts[-1].start()
+            time.sleep(0.05)                                      # arrive in order, all while r0 is running
+        for t in ts:
+            t.join()
+        self.assertEqual(out, [200] * 5)
+        lines = log.read_text().split()
+        self.assertEqual(log.read_text().splitlines(),
+                         [f"{w} r{i}" for i in range(5) for w in ("start", "end")], lines)
+
+    def test_a_model_on_a_parallel_engine_is_not_queued_by_the_proxy(self):
+        self.recipe("a")
+        log = self.tmp / "engine.log"
+        os.environ.update(FAKE_QUEUE_S="0.3", FAKE_LOG=str(log))
+        self.addCleanup(os.environ.pop, "FAKE_QUEUE_S", None)
+        self.addCleanup(os.environ.pop, "FAKE_LOG", None)
+        port = self.start_proxy()
+        self.call(port, "a", stream=False)
+        log.write_text("")
+        ts = [threading.Thread(target=self.call, args=(port, "a", False)) for _ in range(3)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(log.read_text().splitlines()[:3], ["start "] * 3)   # all three reached the engine at once
 
     def test_hold_blocks_swap(self):
         self.recipe("a")
