@@ -32,4 +32,5 @@ ctx = 1048576
 flags = ["--n-cpu-moe", "6", "-fit", "off", "--spec-type", "none"]   # no drafter: its cache won't fit
 
 [fit]
-full_attn_every = 1
+# Nothing needed: the GGUF's sliding_window_pattern says 4 of 24 layers keep a full KV cache.
+# Measured on an RTX 3090 (2026-12-04): the 384k profile starts fully on the GPU, 23.1 GB used.

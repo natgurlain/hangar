@@ -75,11 +75,13 @@ def cmd_fit(a):
     if not vram:
         sys.exit("no GPU found; pass --vram MiB")
     e = fit.estimate(r, vram, headroom_mib=a.headroom, kv_type=a.kv, slots=a.slots)
-    print(f"{r.name}: {e['arch']}, {e['layers']} layers ({e['full_attn_layers']} with a KV cache), "
+    swa = f", {e['swa_layers']} sliding-window ({e['window']} tokens)" if e["swa_layers"] else ""
+    print(f"{r.name}: {e['arch']}, {e['layers']} layers ({e['full_attn_layers']} with a full KV cache{swa}), "
           f"{e['kv_heads']} KV heads x {e['k_len']}+{e['v_len']}")
     print(f"  on GPU: weights {e['weights_gpu_mib']} MiB + drafter {e['extra_gpu_mib']} + compute ~{e['compute_mib']} "
           f"+ headroom {e['headroom_mib']}   (kept on CPU: {e['weights_cpu_mib']} MiB)")
-    print(f"  KV cache ({e['kv_type']}): {e['kv_bytes_per_token'] / 1024:.1f} KiB per token")
+    print(f"  KV cache ({e['kv_type']}): {e['kv_bytes_per_token'] / 1024:.1f} KiB per token"
+          + (f" + {e['swa_fixed_mib']} MiB fixed for the sliding windows" if e["swa_layers"] else ""))
     print(f"  => about {e['max_ctx']:,} tokens of context fit in {vram} MiB"
           + (f" (model max {e['ctx_max']:,})" if e["ctx_max"] else ""))
     for p in r.profiles.values():

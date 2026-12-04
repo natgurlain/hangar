@@ -138,6 +138,18 @@ class TestFit(Env):
         write_gguf(r.files["model"].local("lst"), meta, {"w": 4096})
         self.assertEqual(fit.model_shape(gguf.read(r.files["model"].local("lst"))[0], {})["full_attn_layers"], 1)
 
+    def test_sliding_window_layers_are_a_fixed_cost(self):
+        r = self.recipe("swa", extra='[fit]\nkv_type = "f16"\nubatch = 0\n')
+        pat = [True, True, True, True, True, False] * 4                     # Inkling 2: 4 of 24 layers are full
+        meta = {"general.architecture": "toy", "toy.block_count": 24, "toy.attention.head_count": 24,
+                "toy.attention.head_count_kv": [8] * 24, "toy.attention.key_length": 128,
+                "toy.attention.sliding_window": 1024, "toy.attention.sliding_window_pattern": pat}
+        write_gguf(r.files["model"].local("swa"), meta, {"w": 4096})
+        e = fit.estimate(r, vram_mib=100, headroom_mib=0, compute_mib=0)
+        self.assertEqual((e["full_attn_layers"], e["swa_layers"]), (4, 20))
+        self.assertEqual(e["kv_bytes_per_token"], 4 * 8 * 256 * 2)            # 16 KiB per token
+        self.assertEqual(e["swa_fixed_mib"], 20 * 8 * 256 * 2 * 1024 >> 20)   # 80 MiB for the windows
+
     def test_split_parts(self):
         p = Path("/m/Q-UD-IQ4_XS-00001-of-00002.gguf")
         self.assertEqual([x.name for x in gguf.split_parts(p)],

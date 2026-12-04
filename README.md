@@ -96,20 +96,24 @@ make an untrusted recipe safe.
 
 | Model | Engine | Card | Status |
 |---|---|---|---|
-| `inkling-2-mini` | llamAmpere v0.7.5 | 24 GB | measured on an RTX 3090: 384K context on the card, 164 tok/s on code with the drafter ([inkling-3090](https://github.com/natgurlain/inkling-3090)) |
+| `inkling-2-mini` | llamAmpere v0.7.5 | 24 GB | measured through hangar on an RTX 3090: 384K context on the card (23.1 GB used), 172 tok/s on code with the drafter, cold start 34 s, restart 7.5 s ([inkling-3090](https://github.com/natgurlain/inkling-3090)) |
 | `qwen4-35b-a3b` | llama.cpp v1.1.1 | 24 GB | **not yet measured.** Profiles follow Unsloth's 24 GB guidance (UD-IQ4_XS, engram in RAM, MTP on) |
 
 ## Fit: how much context fits
 
 `hangar fit` reads the GGUF headers. It doesn't load any weights, and needs only the downloaded files.
 
-* **GPU weights:** every tensor, minus the ones the recipe keeps on the CPU, plus drafter files.
+* **GPU weights:** every tensor, plus drafter files, minus what stays in system RAM: the token embedding table
+  (llama.cpp always keeps it on the CPU) and the tensors the recipe lists.
 * **KV cache per token:** layers with a KV cache × KV heads × (key + value dim) × bytes per element of the cache
   type. In hybrid models (linear attention plus every Nth layer full attention), only the full-attention layers
   grow with context. That's why Qwen4 needs about a quarter of the cache of a dense model with the same layout.
+  Sliding-window layers (Inkling 2, Gemma 3) cache only their last `sliding_window` tokens, a fixed cost read from
+  the GGUF.
 * **Context:** (card memory − headroom − GPU weights − compute buffer) ÷ KV per token, rounded down to 4096.
 
-It's an estimate, because engines add buffers of their own. Use it to choose a profile, then check with a real start
+It's an estimate, because engines add buffers of their own. On an RTX 3090 with Inkling 2 Mini, `fit` says
+376,832 tokens; the engine actually fit 393,216, so the estimate is about 4% on the safe side. Use it to choose a profile, then check with a real start
 (`hangar up`, `hangar log`).
 
 ## Notes for RTX 3090 and other consumer cards
