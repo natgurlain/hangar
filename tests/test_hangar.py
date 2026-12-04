@@ -297,12 +297,20 @@ class RangeServer(SimpleHTTPRequestHandler):
     def do_GET(self):
         cls = type(self)
         rng = self.headers.get("Range")
-        start = int(rng.split("=")[1].split("-")[0]) if rng else 0
-        cls.ranges.append(start)
-        body = cls.DATA[start:]
+        start, _, end = (rng.split("=")[1] if rng else "0-").partition("-")
+        start, end = int(start), (int(end) + 1 if end else len(cls.DATA))
+        probe = rng is not None and start == 0 and end == 1      # the size probe is not a download
+        if not probe:
+            cls.ranges.append(start)
+        body = cls.DATA[start:end]
         self.send_response(206 if rng else 200)
         self.send_header("Content-Length", str(len(body)))
+        if rng:
+            self.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(cls.DATA)}")
         self.end_headers()
+        if probe:
+            self.wfile.write(body)
+            return
         if cls.CUT > 0:
             cls.CUT -= 1
             self.wfile.write(body[: len(body) // 2])
@@ -340,6 +348,20 @@ class TestFetch(Env):
         part.write_bytes(data[:100_000])
         self.assertEqual(setup.fetch(spec, "r", log=lambda m: None).read_bytes(), data)
         self.assertEqual(H.ranges, [100_000])
+
+    def test_parallel_download_with_cuts_resumes_every_range(self):
+        data = os.urandom(1_000_000)
+        url, H = self.serve(data, cut=3)
+        self.addCleanup(setattr, setup, "MIN_PARALLEL", setup.MIN_PARALLEL)
+        setup.MIN_PARALLEL = 1
+        spec = config.FileSpec(role="model", sha256=hashlib.sha256(data).hexdigest(), url=url)
+        part = spec.local("r").with_name(spec.local("r").name + ".part")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(data[:100_000])                  # a one-connection download got this far
+        self.assertEqual(setup.fetch(spec, "r", log=lambda m: None).read_bytes(), data)
+        self.assertGreaterEqual(len(H.ranges), setup.CONNS)
+        self.assertTrue(all(r >= 100_000 for r in H.ranges))   # the prefix was kept
+        self.assertFalse(part.with_name(part.name + ".ranges").exists())
 
     def test_connection_cut_resumes_instead_of_deleting(self):
         data = os.urandom(400_000)

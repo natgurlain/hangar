@@ -2,11 +2,19 @@
 
 Downloads are plain HTTPS with resume (no Hugging Face client, so no Xet backend to stall), retried, and checked
 against the recipe's sha256. A verified file gets a `.ok` marker so re-runs skip it.
+
+Large files are fetched over several connections at once (HANGAR_DL_CONNS, default 4): Hugging Face's CDN gives one
+connection about 2-3 MB/s, so on a faster line one stream leaves most of it idle. Each connection fills its own byte
+range of the preallocated `.part` file, and `<file>.part.ranges` records how far each got, so an interrupted parallel
+download resumes where every range stopped.
 """
 import hashlib
+import json
 import os
+import re
 import shutil
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -24,16 +32,88 @@ def sha256(path):
     return h.hexdigest()
 
 
-def _get(url, dst_part, log):
-    have = dst_part.stat().st_size if dst_part.exists() else 0
+CONNS = int(os.environ.get("HANGAR_DL_CONNS", 4))
+MIN_PARALLEL = int(os.environ.get("HANGAR_DL_MIN_PARALLEL", 256 << 20))   # smaller remainders: one connection
+
+
+def _request(url, start=None, end=None):
+    """A GET for bytes [start, end) (end None: to the end of the file)."""
     req = urllib.request.Request(url, headers={"User-Agent": "hangar/0.1"})
-    if have:
-        req.add_header("Range", f"bytes={have}-")
+    if start is not None:
+        req.add_header("Range", f"bytes={start}-" + ("" if end is None else str(end - 1)))
     tok = os.environ.get("HF_TOKEN")
     if tok and url.startswith("https://huggingface.co/"):
         # unredirected: Hugging Face redirects to a CDN, which must not see the token
         req.add_unredirected_header("Authorization", f"Bearer {tok}")
-    with urllib.request.urlopen(req, timeout=60) as r:
+    return urllib.request.urlopen(req, timeout=60)
+
+
+def _total_size(url):
+    """The file's size if the server serves byte ranges, else None."""
+    with _request(url, 0, 1) as r:
+        m = re.match(r"bytes 0-0/(\d+)$", r.headers.get("Content-Range") or "")
+        return int(m.group(1)) if r.status == 206 and m else None
+
+
+def _get_parallel(url, part, total, conns, log):
+    """Fill `part` (preallocated to `total`) over several connections; `.ranges` remembers each one's progress."""
+    state = part.with_name(part.name + ".ranges")
+    if state.exists():
+        ranges = json.loads(state.read_text())
+    else:                                       # start, or continue a one-connection download that got this far
+        have = part.stat().st_size if part.exists() else 0
+        step = -(-(total - have) // conns)
+        ranges = [[s, min(s + step, total)] for s in range(have, total, step)]
+        with open(part, "ab") as f:
+            f.truncate(total)
+    lock = threading.Lock()
+
+    def save():
+        tmp = state.with_name(state.name + ".tmp")
+        tmp.write_text(json.dumps(ranges))
+        tmp.replace(state)
+
+    save()
+    fd = os.open(part, os.O_WRONLY)
+    errors = []
+
+    def work(rg):
+        try:
+            with _request(url, rg[0], rg[1]) as r:
+                if r.status != 206:
+                    raise OSError(f"server ignored the byte range (HTTP {r.status})")
+                while rg[0] < rg[1] and (b := r.read(min(CHUNK, rg[1] - rg[0]))):
+                    os.pwrite(fd, b, rg[0])
+                    with lock:
+                        rg[0] += len(b)
+        except (urllib.error.URLError, OSError, TimeoutError) as e:
+            errors.append(e)
+
+    try:
+        threads = [threading.Thread(target=work, args=(rg,), daemon=True) for rg in ranges if rg[0] < rg[1]]
+        for t in threads:
+            t.start()
+        last = time.time()
+        while any(t.is_alive() for t in threads):
+            time.sleep(0.5)
+            with lock:
+                save()
+            if time.time() - last > 15:
+                last = time.time()
+                left = sum(e - s for s, e in ranges)
+                log(f"  {(total - left) / 1e9:.1f} / {total / 1e9:.1f} GB  ({len(threads)} connections)")
+        with lock:
+            save()
+    finally:
+        os.close(fd)
+    left = sum(e - s for s, e in ranges)
+    if left:
+        raise errors[0] if errors else OSError(f"{left} bytes still missing")
+
+
+def _get(url, dst_part, log):
+    have = dst_part.stat().st_size if dst_part.exists() else 0
+    with _request(url, have if have else None) as r:
         if have and r.status != 206:      # server ignored the range: start over
             have = 0
         length = r.headers.get("Content-Length")
@@ -61,10 +141,19 @@ def fetch(spec, recipe_name, log=print, tries=10):
     part = dst.with_name(dst.name + ".part")
     if dst.exists() and not part.exists():
         dst.rename(part)  # unverified leftover: verify it as a partial download
+    state = part.with_name(part.name + ".ranges")
     for i in range(1, tries + 1):
         try:
-            log(f"get   {spec.role}: {spec.source_url()}")
-            _get(spec.source_url(), part, log)
+            url = spec.source_url()
+            log(f"get   {spec.role}: {url}")
+            total = _total_size(url) if CONNS > 1 else None
+            have = part.stat().st_size if part.exists() else 0
+            if state.exists() and total is None:
+                raise SystemExit(f"{spec.role}: the server stopped serving byte ranges; delete {part} and retry")
+            if state.exists() or (total is not None and total - have >= MIN_PARALLEL):
+                _get_parallel(url, part, total, CONNS, log)
+            else:
+                _get(url, part, log)
             break
         except (urllib.error.URLError, OSError, TimeoutError) as e:
             if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404):
@@ -77,6 +166,7 @@ def fetch(spec, recipe_name, log=print, tries=10):
         raise SystemExit(f"{spec.role}: download failed after {tries} tries")
     log(f"check {spec.role}")
     got = sha256(part)
+    state.unlink(missing_ok=True)
     if got != spec.sha256:
         part.unlink()
         raise SystemExit(f"{spec.role}: checksum mismatch (got {got}), deleted; run setup again")
