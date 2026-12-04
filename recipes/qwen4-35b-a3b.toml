@@ -45,7 +45,12 @@ flags = ["--pack", "{dir}/strata/pack-trunk40", "--native", "{dir}/strata/Qwen4-
          "--ple-gguf", "{file:engram}", "--ple-io", "ram", "--kv", "int8", "--vram-reserve-mib", "64",
          "--expert-profile", "{dir}/strata/expert-profile-40x256.bin",
          "--mtp", "{dir}/strata/rt-q4_0-dvocab", "--mtp-hnorm", "stream", "--mtp-q4", "all",
-         "--spec", "4", "--spec-min-p", "0.35", "--prefill", "512", "--vision"]
+         "--spec", "4", "--spec-min-p", "0.35", "--prefill", "512", "--vision",
+         # Conversations parked in system RAM between turns. An agent and its subagents rotate through more than the
+         # default 4 slots, and a client's short side requests (titles, summaries) would evict a 100K-token chat that
+         # then has to be read again from scratch (40 s at 100K). Skip short requests; keep up to 8 conversations.
+         "--conversation-cache-mib", "16384", "--conversation-cache-slots", "8",
+         "--conversation-cache-min-tokens", "1024"]
 default_profile = "256k"
 
 [serve.config]
