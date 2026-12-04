@@ -48,8 +48,8 @@ flags = ["--pack", "{dir}/strata/pack-trunk40", "--native", "{dir}/strata/Qwen4-
          "--spec", "4", "--spec-min-p", "0.35", "--prefill", "512", "--vision",
          # Conversations parked in system RAM between turns. An agent and its subagents rotate through more than the
          # default 4 slots, and a client's short side requests (titles, summaries) would evict a 100K-token chat that
-         # then has to be read again from scratch (40 s at 100K). Skip short requests; keep up to 8 conversations.
-         "--conversation-cache-mib", "16384", "--conversation-cache-slots", "8",
+         # then has to be read again from scratch (40 s at 100K). Skip short requests; keep up to 16 conversations.
+         "--conversation-cache-mib", "24576", "--conversation-cache-slots", "16",
          "--conversation-cache-min-tokens", "1024"]
 default_profile = "256k"
 
