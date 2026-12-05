@@ -18,12 +18,16 @@ manager, and it binds to localhost only.
 ## Quick start
 
 ```bash
-git clone https://github.com/natgurlain/hangar && cd hangar
-./hangar.sh doctor                      # driver, toolkit, GPUs, recipes
-./hangar.sh setup qwen4-35b-a3b         # build the pinned Strata, download + verify ~34 GB, convert
-./hangar.sh fit qwen4-35b-a3b           # how much context fits on your card
-./hangar.sh serve                       # http://127.0.0.1:8081/v1
+uv tool install git+https://github.com/natgurlain/hangar   # or: git clone ... && cd hangar, then ./hangar.sh instead of hangar
+hangar doctor                      # driver, toolkit, GPUs, recipes
+hangar setup qwen4-35b-a3b         # build the pinned Strata, download + verify ~34 GB, convert
+hangar fit qwen4-35b-a3b           # how much context fits on your card
+hangar install-service             # http://127.0.0.1:8081/v1, kept running by systemd (or: hangar serve)
 ```
+
+An installed hangar keeps models and state in `~/.local/share/hangar` (`HANGAR_HOME`); a checkout keeps them in
+`work/`. Your own recipes and engines go in `~/.config/hangar/recipes` and `~/.config/hangar/engines` (`HANGAR_CONFIG`):
+they add to the bundled ones, a file with the same name replaces a bundled one, and upgrades never touch them.
 
 Then point any OpenAI client at it:
 
@@ -43,12 +47,14 @@ from disk.
 | `setup <model>` | builds the pinned engine for your card's CUDA arch and downloads every file (resumable, checksummed, no Hugging Face client needed) |
 | `up <model> [profile] [--gpu 0,1]` | starts a model without the proxy. It waits for the GPU to be empty first. |
 | `down <model>\|all` | stops it, and anything it spawned |
-| `status` | GPUs, memory, power limit, what's in each bay |
+| `status` | GPUs, memory, power limit, what's in each bay, and the endpoint's requests and queues |
 | `log <model>` | follows the model server's log |
 | `fit <model>` | estimates the largest context that fits, from the GGUF headers (see below) |
 | `serve [--port 8081]` | the endpoint; swaps models on request |
 | `hold <model>` / `release <model>` | keeps a model from being swapped out, e.g. during a long agent run |
 | `doctor` | checks tools, GPUs and recipes |
+| `install-service [--port 8081]` / `uninstall-service` | runs `serve` under systemd: restarted if it crashes, started at boot |
+| `upgrade` | updates hangar: `git pull` for a checkout, `uv tool upgrade` for an install |
 
 Several agents can share one model. For an engine that runs one request at a time (`serial = true`, e.g. Strata),
 the proxy sends requests on one at a time, first come first served. A streaming request that waits longer than 15 s
@@ -60,6 +66,32 @@ with `?model=`, or leave it out when only one model is up. GET requests never st
 **Security model.** The endpoint answers only requests whose `Host` and `Origin` are localhost, and it refuses
 cross-site browser requests. That stops web pages and DNS rebinding from driving your GPU. Each bay's engine port gets
 a random API key that only the proxy knows, so the internal ports can't be used directly.
+
+## Running it unattended
+
+* **Service.** `hangar install-service` writes two systemd user units. `hangar.socket` holds the port and
+  `hangar.service` runs `serve` with `Restart=always`. For it to start at boot and keep running after you log out, run
+  `sudo loginctl enable-linger $USER` once. Logs: `journalctl --user -u hangar -f`.
+* **Restarts drop nothing.** `systemctl --user restart hangar` (after an upgrade, say) sends SIGTERM. The proxy stops
+  accepting connections and lets the requests in progress finish (`HANGAR_DRAIN_S`, default 900 s). New connections
+  wait in the socket, which systemd keeps open, until the new process takes them. The models keep running throughout
+  (`KillMode=process`), with their caches.
+* **Watchdog.** Every 30 s `serve` checks each model. If its server exited, hangar cleans up the server and anything it
+  left running on the GPU. If its health check fails 3 times in a row, hangar stops it. Either way, the next request
+  starts it again.
+* **Swap protection.** A model that answered a request in the last `HANGAR_MIN_RESIDENCY_S` seconds (default 300)
+  isn't stopped to make room for another. The other request gets a 503 that says which model is busy and for how
+  long, instead of both thrashing the card. `hold` pins a model indefinitely.
+* **Queues and keepalives.** For an engine that runs one request at a time (`serial = true`, e.g. Strata), the proxy
+  sends requests on one at a time, first come first served. A streaming request that waits longer than 15 s gets its
+  response headers, then a keepalive comment every 15 s, so clients don't time out while it waits its turn.
+* **What happened.** Each request is one JSON line in `$HANGAR_HOME/requests.jsonl`: model, time waiting for a turn,
+  time to first byte, duration, status, bytes, and the token counts the engine reports (prompt, cached, completion).
+  Nothing from the request's content is stored. `GET /metrics` has the same data as Prometheus counters, plus queue
+  depth, requests in flight, swaps and watchdog actions. `GET /hangar/status` and `hangar status` show the queues.
+* **Smoke test** against the real thing: `python tests/smoke.py --url http://127.0.0.1:8081`. It checks the
+  endpoint, its security checks, a streamed and a plain completion, status and metrics. `--swap` also starts every
+  other recipe.
 
 ## Recipes
 
@@ -170,6 +202,11 @@ file. They cover:
 * starting and swapping models: requests that arrive while a model is still loading, holds, two GPUs, the busy-card
   guard, and never evicting for a model that can't fit anyway
 * the endpoint's host, origin and API-key checks
+* first-come-first-served queues, keepalives for queued streams, swap protection
+* the request log, `/metrics`, `/hangar/status`
+* the watchdog (an engine that died, one whose health check fails), graceful shutdown, and a restart under systemd
+  socket activation that loses no request
+* the service units, user recipes and engines, and what the package ships
 * downloads: resume, connections cut mid-download, checksums
 * the fit math
 

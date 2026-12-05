@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hangar"
+version = "0.2.0"
+description = "Serve local models on your own GPUs behind one OpenAI-compatible endpoint"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+hangar = "hangar.__main__:main"
+
+[project.urls]
+Repository = "https://github.com/natgurlain/hangar"
+
+[tool.hatch.build.targets.wheel]
+packages = ["hangar"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"recipes" = "hangar/_data/recipes"
+"engines" = "hangar/_data/engines"
+"tools" = "hangar/_data/tools"

@@ -10,14 +10,20 @@
   hangar serve [--port 8081]        the endpoint; swaps models on request
   hangar hold|release <model>       keep a model from being swapped out
   hangar doctor                     check tools, GPUs and recipes
+  hangar install-service [--port 8081]   run serve under systemd (survives crashes and reboots)
+  hangar uninstall-service
+  hangar upgrade                    update hangar (git pull for a checkout, uv tool upgrade for an install)
+  hangar --version
 """
 import argparse
+import json
 import os
+import urllib.request
 import shutil
 import subprocess
 import sys
 
-from . import bays, config, fit, gpu, proxy
+from . import __version__, bays, config, fit, gpu, proxy
 
 
 def cmd_ls(a):
@@ -59,6 +65,27 @@ def cmd_status(a):
               f"{b['engine']}@{b['commit'][:8]}")
     if not gpu.gpus():
         print("no NVIDIA GPU found (nvidia-smi)")
+    st = _serve_status()
+    if st is None:
+        print("endpoint: not running (hangar serve, or hangar install-service)")
+        return
+    print(f"endpoint: port {st['port']}, up {st['uptime_s'] // 60} min{'  DRAINING' if st['draining'] else ''}"
+          + (f", held: {', '.join(st['held'])}" if st["held"] else ""))
+    for m in sorted(set(st["inflight"]) | set(st["queues"])):
+        q = st["queues"].get(m, {})
+        wait = f", {q['waiting']} waiting (oldest {q['oldest_wait_s']:.0f} s)" if q.get("waiting") else ""
+        print(f"  {m}: {st['inflight'].get(m, 0)} request(s) in progress{wait}")
+
+
+def _serve_status():
+    """The running endpoint's /hangar/status, or None."""
+    try:
+        port = json.loads((config.HOME / "serve.json").read_text())["port"]
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/hangar/status", headers={"Host": "127.0.0.1"})
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return {**json.loads(r.read()), "port": port}
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 def cmd_log(a):
@@ -95,6 +122,32 @@ def cmd_serve(a):
     proxy.serve(a.port)
 
 
+def cmd_install_service(a):
+    from . import service
+    service.install(a.port)
+
+
+def cmd_uninstall_service(a):
+    from . import service
+    service.uninstall()
+
+
+def cmd_upgrade(a):
+    if config.CHECKOUT and (config.ROOT / ".git").exists():
+        cmd = ["git", "-C", str(config.ROOT), "pull", "--ff-only"]
+    elif shutil.which("uv"):
+        cmd = ["uv", "tool", "upgrade", "hangar"]
+    else:
+        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "hangar @ git+https://github.com/natgurlain/hangar"]
+    print("$ " + " ".join(cmd))
+    r = subprocess.run(cmd)
+    if r.returncode:
+        sys.exit(r.returncode)
+    print("upgraded. Restart the endpoint to use it: systemctl --user restart hangar (requests in progress finish "
+          "first), or stop and start hangar serve. Running models keep running; a recipe change applies when a model "
+          "next starts (hangar down <model>).")
+
+
 def cmd_hold(a):
     proxy.set_hold(a.model, a.cmd == "hold")
     print(("holding " if a.cmd == "hold" else "released ") + a.model)
@@ -113,6 +166,7 @@ def cmd_doctor(a):
         print(f"BAD nvidia-smi: {err.splitlines()[0]}{hint}")
     for g in gpu.gpus():
         print(f"ok  GPU {g.index}: {g.name}, {g.total_mib} MiB, sm{g.cc.replace('.', '')}, {g.power_limit_w:.0f} W")
+    print(f"ok  hangar {__version__}: home {config.HOME}, your recipes and engines in {config.USER}")
     for n in config.recipe_names():
         try:
             config.recipe(n)
@@ -127,6 +181,7 @@ def cmd_doctor(a):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="hangar", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--version", action="version", version=f"hangar {__version__}")
     s = p.add_subparsers(dest="cmd", required=True)
     s.add_parser("ls").set_defaults(f=cmd_ls)
     x = s.add_parser("setup"); x.add_argument("model"); x.set_defaults(f=cmd_setup)
@@ -142,6 +197,10 @@ def main(argv=None):
     for c in ("hold", "release"):
         x = s.add_parser(c); x.add_argument("model"); x.set_defaults(f=cmd_hold)
     s.add_parser("doctor").set_defaults(f=cmd_doctor)
+    x = s.add_parser("install-service"); x.add_argument("--port", type=int, default=8081)
+    x.set_defaults(f=cmd_install_service)
+    s.add_parser("uninstall-service").set_defaults(f=cmd_uninstall_service)
+    s.add_parser("upgrade").set_defaults(f=cmd_upgrade)
     a = p.parse_args(argv)
     try:
         a.f(a)

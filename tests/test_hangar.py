@@ -5,6 +5,8 @@
 import hashlib
 import http.client
 import json
+import signal
+import subprocess
 import os
 import shutil
 import struct
@@ -19,7 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from hangar import bays, config, fit, gguf, proxy, setup  # noqa: E402
+from hangar import bays, config, fit, gguf, obs, proxy, service, setup  # noqa: E402
 
 SHA0 = "0" * 64
 
@@ -57,11 +59,18 @@ class Env(unittest.TestCase):
         for d in ("home", "recipes", "engines"):
             (self.tmp / d).mkdir()
         self._saved = (config.HOME, config.RECIPES, config.ENGINES, os.environ.get("HANGAR_FAKE_GPUS"))
+        self._saved_user = config.USER
         config.HOME, config.RECIPES, config.ENGINES = self.tmp / "home", self.tmp / "recipes", self.tmp / "engines"
+        config.USER = self.tmp / "user"
+        self.addCleanup(setattr, config, "USER", self._saved_user)
         os.environ["HANGAR_FAKE_GPUS"] = "24576:0"
         os.environ["HANGAR_FREE_TIMEOUT"] = "2"
         os.environ.pop("FAKE_START_S", None)
         proxy._turns.clear()
+        proxy._last_used.clear()
+        self._residency = proxy.MIN_RESIDENCY_S
+        proxy.MIN_RESIDENCY_S = 0          # swap tests swap at once; swap protection has its own test
+        self.addCleanup(setattr, proxy, "MIN_RESIDENCY_S", self._residency)
         (config.ENGINES / "fake.toml").write_text(
             'name = "fake"\napi_key_env = "FAKE_API_KEY"\n'
             f'command = [{json.dumps(sys.executable)}, {json.dumps(str(ROOT / "tests" / "fake_engine.py"))}]\n'
@@ -503,8 +512,9 @@ class TestFetch(Env):
         srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.shutdown)
+        real_sleep = setup.time.sleep              # setup.time is the time module: keep the real one to put back
         setup.time.sleep = lambda s: None          # no retry back-off in tests
-        self.addCleanup(lambda: setattr(setup.time, "sleep", time.sleep))
+        self.addCleanup(setattr, setup.time, "sleep", real_sleep)
         return f"http://127.0.0.1:{srv.server_address[1]}/m.gguf", H
 
     def test_download_and_checksum(self):
@@ -551,3 +561,219 @@ class TestFetch(Env):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestProduction(Env):
+    start_proxy, call, get = TestBaysAndProxy.start_proxy, TestBaysAndProxy.call, TestBaysAndProxy.get
+
+    def env(self, **kw):
+        for k, v in kw.items():
+            os.environ[k] = str(v)
+            self.addCleanup(os.environ.pop, k, None)
+
+    def test_a_model_in_use_is_not_swapped_out(self):
+        self.recipe("a")
+        self.recipe("b")
+        proxy.MIN_RESIDENCY_S = 60
+        port = self.start_proxy()
+        self.assertEqual(self.call(port, "a", stream=False)[0], 200)
+        st, txt = self.call(port, "b", stream=False)             # one GPU, and a was used just now
+        self.assertEqual(st, 503)
+        self.assertIn("a is in use", txt)
+        self.assertEqual([b["recipe"] for b in bays.bays()], ["a"])
+        proxy._last_used["a"] = time.time() - 61                 # idle long enough: b may take the card
+        self.assertEqual(self.call(port, "b", stream=False)[0], 200)
+        self.assertEqual([b["recipe"] for b in bays.bays()], ["b"])
+
+    def test_each_request_is_logged_with_timings_and_tokens(self):
+        self.recipe("a")
+        port = self.start_proxy()
+        self.call(port, "a")
+        self.call(port, "a", stream=False)
+        lines = [json.loads(x) for x in (config.HOME / "requests.jsonl").read_text().splitlines()]
+        self.assertEqual([(x["model"], x["stream"], x["status"]) for x in lines], [("a", True, 200), ("a", False, 200)])
+        for x in lines:
+            self.assertEqual(x["usage"], {"prompt": 120, "completion": 3, "cached": 100})
+            self.assertGreater(x["bytes"], 0)
+            self.assertGreaterEqual(x["duration_s"], x["ttfb_s"])
+        self.assertNotIn("messages", json.dumps(lines))         # nothing of the request's content is kept
+
+    def test_metrics_and_status(self):
+        (config.ENGINES / "fake.toml").write_text((config.ENGINES / "fake.toml").read_text() + "serial = true\n")
+        self.recipe("a")
+        self.env(FAKE_QUEUE_S=1.5)
+        port = self.start_proxy()
+        self.call(port, "a", stream=False)
+        ts = [threading.Thread(target=self.call, args=(port, "a", False)) for _ in range(3)]
+        try:
+            for t in ts:
+                t.start()
+            for _ in range(40):                                 # until all three have arrived
+                st = json.loads(self.get(port, "/hangar/status")[1])
+                if st["inflight"].get("a") == 3:
+                    break
+                time.sleep(0.05)
+            time.sleep(0.2)
+            st = json.loads(self.get(port, "/hangar/status")[1])
+            self.assertEqual(st["up"], ["a"])
+            self.assertEqual(st["inflight"], {"a": 3})
+            self.assertEqual(st["queues"]["a"]["waiting"], 2)   # one at the engine, two waiting their turn
+            self.assertGreaterEqual(st["queues"]["a"]["oldest_wait_s"], 0.1)
+        finally:
+            for t in ts:                                        # never leave a request behind to start an engine
+                t.join()
+        code, text = self.get(port, "/metrics")
+        self.assertEqual(code, 200)
+        self.assertIn('hangar_requests_total{model="a",status="200"}', text)
+        self.assertIn('hangar_tokens_total{model="a",kind="cached"}', text)
+        self.assertIn('hangar_model_up{model="a"} 1', text)
+        self.assertIn('hangar_queue_waiting{model="a"} 0', text)
+        self.assertEqual(self.get(port, "/metrics", headers={"Host": "evil.example"})[0], 403)
+
+    def test_watchdog_cleans_up_an_engine_that_died_and_what_it_left_running(self):
+        self.recipe("a")
+        child_file = self.tmp / "child.pid"
+        self.env(FAKE_CHILD=child_file)
+        b = bays.up("a", log=lambda m: None, wait_s=20)
+        child = int(child_file.read_text())
+        os.kill(b["pid"], signal.SIGKILL)                        # the server dies; its child keeps running
+        time.sleep(0.3)
+        logs = []
+        proxy.watchdog_round({}, log=logs.append)
+        self.assertIn("a exited", " ".join(logs))
+        self.assertEqual(bays.states(), [])
+        time.sleep(0.3)
+        with self.assertRaises(ProcessLookupError):
+            for _ in range(20):                                  # killed: gone once its parent reaped it
+                os.kill(child, 0)
+                if bays._proc_stat(child) and bays._proc_stat(child)[0] == "Z":
+                    raise ProcessLookupError
+                time.sleep(0.1)
+
+    def test_watchdog_stops_an_engine_whose_health_check_keeps_failing(self):
+        self.recipe("a")
+        flag = self.tmp / "unhealthy"
+        self.env(FAKE_HEALTH_FILE=flag)
+        bays.up("a", log=lambda m: None, wait_s=20)
+        fails, logs = {}, []
+        proxy.watchdog_round(fails, log=logs.append)
+        self.assertEqual(fails, {})                             # healthy
+        flag.write_text("x")
+        for _ in range(proxy.HEALTH_FAILS - 1):
+            proxy.watchdog_round(fails, log=logs.append)
+        self.assertIsNotNone(bays.bay("a"))                     # not yet: one bad check is not enough
+        proxy.watchdog_round(fails, log=logs.append)
+        self.assertIsNone(bays.bay("a"))
+        self.assertIn("failed 3 health checks", " ".join(logs))
+
+    def test_sigterm_lets_requests_in_progress_finish(self):
+        """A graceful restart: the request in flight gets its whole answer, the process then exits by itself."""
+        self.recipe("a")
+        self.env(FAKE_QUEUE_S=2)
+        env = {**os.environ, "HANGAR_HOME": str(config.HOME), "HANGAR_RECIPES": str(config.RECIPES),
+               "HANGAR_ENGINES": str(config.ENGINES), "HANGAR_CONFIG": str(config.USER), "PYTHONPATH": str(ROOT)}
+        srv = subprocess.Popen([sys.executable, "-m", "hangar", "serve", "--port", "0"], env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(srv.kill)
+        for _ in range(400):
+            if (config.HOME / "serve.json").exists() or srv.poll() is not None:
+                break
+            time.sleep(0.05)
+        self.assertIsNone(srv.poll(), srv.stdout.read() if srv.poll() is not None else "")
+        port = json.loads((config.HOME / "serve.json").read_text())["port"]
+        out = {}
+        t = threading.Thread(target=lambda: out.update(r=self.call(port, "a")))
+        t.start()
+        for _ in range(200):                                     # wait until the request is at the engine
+            if bays.bay("a") and bays.bay("a").get("ready"):
+                break
+            time.sleep(0.05)
+        time.sleep(0.5)
+        srv.send_signal(signal.SIGTERM)
+        t.join(30)
+        self.assertEqual(out["r"][0], 200)
+        self.assertIn("[DONE]", out["r"][1])
+        self.assertEqual(srv.wait(30), 0)
+        self.assertIn("stopped", srv.stdout.read())
+
+    def test_service_units(self):
+        u = service.units(18081, python="/usr/bin/python3", env={"HANGAR_HOME": "/srv/h", "PATH": "/usr/bin"})
+        sock, svc = u["hangar.socket"], u["hangar.service"]
+        self.assertIn("ListenStream=127.0.0.1:18081", sock)
+        self.assertIn("ExecStart=/usr/bin/python3 -m hangar serve --port 18081", svc)
+        self.assertIn('Environment=HANGAR_HOME="/srv/h"', svc)
+        self.assertIn("KillMode=process", svc)                 # a restart must not stop the models
+        self.assertIn("Restart=always", svc)
+        self.assertIn(f"TimeoutStopSec={int(proxy.DRAIN_S) + 60}", svc)
+        self.assertIn(f'Environment=PYTHONPATH="{config.ROOT}"', svc)
+
+    def _serve_on(self, fd, env):
+        """hangar serve on an inherited socket, the way systemd starts it (fd 3, LISTEN_PID = its own pid)."""
+        boot = ("import os,sys; os.dup2(int(sys.argv[1]), 3); os.environ['LISTEN_FDS']='1'; "
+                "os.environ['LISTEN_PID']=str(os.getpid()); "
+                "os.execv(sys.executable, [sys.executable, '-m', 'hangar', 'serve', '--port', '0'])")
+        p = subprocess.Popen([sys.executable, "-c", boot, str(fd)], env=env, pass_fds=(fd,),
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(p.kill)
+        return p
+
+    def test_a_restart_under_socket_activation_drops_nothing(self):
+        """The old process finishes its request; a client that connects while it drains waits in the socket and is
+        answered by the next process."""
+        self.recipe("a")
+        self.env(FAKE_QUEUE_S=2)
+        env = {**os.environ, "HANGAR_HOME": str(config.HOME), "HANGAR_RECIPES": str(config.RECIPES),
+               "HANGAR_ENGINES": str(config.ENGINES), "HANGAR_CONFIG": str(config.USER), "PYTHONPATH": str(ROOT)}
+        import socket as socketlib
+        ls = socketlib.create_server(("127.0.0.1", 0), backlog=64)
+        port = ls.getsockname()[1]
+        self.addCleanup(ls.close)
+        a = self._serve_on(ls.fileno(), env)
+        self.assertEqual(self.call(port, "a", stream=False)[0], 200)   # up; the model stays up across the restart
+        out = {}
+        t1 = threading.Thread(target=lambda: out.update(first=self.call(port, "a")))
+        t1.start()
+        time.sleep(0.5)
+        a.send_signal(signal.SIGTERM)
+        time.sleep(0.3)
+        t2 = threading.Thread(target=lambda: out.update(second=self.call(port, "a", stream=False)))
+        t2.start()                                             # arrives while the old process drains
+        self.assertEqual(a.wait(30), 0)
+        self.assertIn("draining", a.stdout.read())
+        b = self._serve_on(ls.fileno(), env)
+        t1.join(30)
+        t2.join(30)
+        self.assertEqual(out["first"][0], 200)
+        self.assertIn("[DONE]", out["first"][1])
+        self.assertEqual(out["second"][0], 200)
+        self.assertIn("hi from a", out["second"][1])
+        b.send_signal(signal.SIGTERM)
+        self.assertEqual(b.wait(30), 0)
+
+    def test_your_recipes_and_engines_add_to_and_replace_bundled_ones(self):
+        self.recipe("a")
+        (config.USER / "recipes").mkdir(parents=True)
+        (config.USER / "engines").mkdir(parents=True)
+        (config.USER / "recipes" / "mine.toml").write_text((config.RECIPES / "a.toml").read_text().replace('"a"', '"mine"'))
+        (config.USER / "recipes" / "a.toml").write_text((config.RECIPES / "a.toml").read_text().replace("4096", "8192"))
+        (config.USER / "engines" / "fake.toml").write_text((config.ENGINES / "fake.toml").read_text() + "serial = true\n")
+        self.assertEqual(config.recipe_names(), ["a", "mine"])
+        self.assertEqual(config.recipe("a").profile().ctx, 8192)           # yours replaces the bundled one
+        self.assertTrue(config.engines()["fake"].serial)
+
+    def test_package_build_ships_recipes_engines_and_tools(self):
+        """What `uv tool install` gets: the wheel has the CLI entry point and the data the recipes need."""
+        if not shutil.which("uv"):
+            self.skipTest("uv not installed")
+        out = self.tmp / "dist"
+        r = subprocess.run(["uv", "build", "--wheel", "-o", str(out), str(ROOT)], capture_output=True, text=True)
+        if r.returncode and "network" in (r.stderr + r.stdout).lower():
+            self.skipTest("no network for the build backend")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        import zipfile
+        names = zipfile.ZipFile(next(out.glob("*.whl"))).namelist()
+        for want in ("hangar/_data/recipes/qwen4-35b-a3b.toml", "hangar/_data/engines/strata.toml",
+                     "hangar/_data/tools/strata_expert_profile.py", "hangar/proxy.py"):
+            self.assertIn(want, names)
+        self.assertTrue(any(n.endswith("entry_points.txt") for n in names))
+

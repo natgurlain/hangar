@@ -50,11 +50,20 @@ flags = ["--pack", "{dir}/strata/pack-trunk40", "--native", "{dir}/strata/Qwen4-
          # default 4 slots, and a client's short side requests (titles, summaries) would evict a 100K-token chat that
          # then has to be read again from scratch (40 s at 100K). Skip short requests; keep up to 16 conversations.
          "--conversation-cache-mib", "24576", "--conversation-cache-slots", "16",
-         "--conversation-cache-min-tokens", "1024"]
+         "--conversation-cache-min-tokens", "1024",
+         # Conversations the RAM cache drops go to disk instead, in the store, and are kept across restarts and model
+         # swaps (the folder is tied to the model's fingerprint), so an agent's next turn reads them back, not its whole
+         # prompt again.
+         "--conversation-spill-dir", "{dir}/strata/conversations", "--conversation-spill-mib", "65536",
+         "--conversation-spill-persist"]
 default_profile = "256k"
 
 [serve.config]
 tokenizer = "{dir}/strata/pack-trunk40/tokenizer"
+# Thinking is wrapped up after this many tokens and the model answers. Over 513 agent turns the median was 405 and the
+# 90th percentile 2,341; this only ends runaway turns (some ran 24K-48K tokens, up to 3 minutes). A budget the client
+# sends overrides it.
+reasoning_budget_tokens = 16384
 vision = { exe = "{src}/build-vision/bin/strata-vision", mmproj = "{file:mmproj}", model = "{file:model}" }
 
 [profiles.256k]

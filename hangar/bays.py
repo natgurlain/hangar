@@ -63,6 +63,54 @@ def _alive(pid, started_as=None):
     return True
 
 
+def states():
+    """Every bay state file as it is, dead or alive (the watchdog decides what to do with each)."""
+    out = []
+    for p in run_dir().glob("*.json"):
+        try:
+            out.append(json.loads(p.read_text()))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def is_alive(b):
+    return _alive(b["pid"], b.get("proc_start"))
+
+
+def reap(b):
+    """Clean up a bay whose server exited: kill what is left of its process group (an engine child can outlive the
+    server and keep the GPU busy), unless the pid now belongs to another process, then remove its state."""
+    pid = b["pid"]
+    try:
+        os.kill(pid, 0)
+        reused = (st := _proc_stat(pid)) is not None and st[0] != "Z" and b.get("proc_start") not in (None, st[1])
+    except ProcessLookupError:
+        reused = False
+    except PermissionError:
+        reused = True
+    if not reused:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+    (run_dir() / f"{b['recipe']}.json").unlink(missing_ok=True)
+
+
+def healthy(b, timeout_s=10):
+    eng = config.engines().get(b["engine"])
+    url = f"http://127.0.0.1:{b['port']}{eng.health if eng else '/health'}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+            return resp.status == 200
+    except OSError:
+        return False
+
+
 def bays():
     """Running bays, newest first. Stale state files (process gone) are removed."""
     out = []
@@ -72,7 +120,7 @@ def bays():
         except (OSError, ValueError):
             continue
         if not _alive(b["pid"], b.get("proc_start")):
-            p.unlink(missing_ok=True)
+            reap(b)               # also ends anything the dead server left running on the GPU
             continue
         out.append(b)
     return sorted(out, key=lambda b: -b["started"])

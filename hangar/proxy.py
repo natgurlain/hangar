@@ -4,14 +4,23 @@ A request names a model. If it's up, the request is forwarded (streaming passes 
 puts it in a bay: a free GPU if there is one, otherwise it stops the least recently used model that isn't held,
 waits for the card to empty, and starts the new one. `hangar hold <model>` protects a model from being swapped out
 (e.g. during a long agent run). Requests to a model that's starting wait for it.
+
+A model that served a request in the last HANGAR_MIN_RESIDENCY_S seconds isn't swapped out: the other request gets a
+503 saying which model is busy. A watchdog checks every bay: an engine that exited is cleaned up (with anything it
+left running) and one whose health check keeps failing is stopped; the next request starts it again. On SIGTERM the
+proxy stops accepting connections and lets the requests in progress finish (HANGAR_DRAIN_S), so a restart under
+systemd's socket activation drops nothing: new connections wait in the socket until the new process takes them.
 """
 import json
+import os
+import signal
+import socket
 import threading
 import time
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import bays, config
+from . import bays, config, obs
 
 CLIENT_AUTH = {"authorization", "x-api-key"}
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization",
@@ -21,6 +30,13 @@ MAX_BODY = 64 << 20
 # or behind a model start) gets its 200 and SSE headers now, then a comment line this often until the engine answers.
 # Node's fetch gives up after 5 minutes without response headers, and some clients after 5 minutes without a byte.
 HEARTBEAT_S = 15.0
+MIN_RESIDENCY_S = float(os.environ.get("HANGAR_MIN_RESIDENCY_S", 300))
+WATCHDOG_S = float(os.environ.get("HANGAR_WATCHDOG_S", 30))
+HEALTH_FAILS = 3                 # failed health checks in a row before the watchdog stops a bay
+DRAIN_S = float(os.environ.get("HANGAR_DRAIN_S", 900))
+_active = 0                      # requests being handled, for the drain
+_active_lock = threading.Lock()
+_draining = threading.Event()
 _swap = threading.Lock()
 _last_used = {}
 _inflight = {}
@@ -37,21 +53,31 @@ class Turns:
     def __init__(self):
         self.cv = threading.Condition()
         self.next = self.serving = 0
+        self.arrived = {}            # ticket -> monotonic time, while it waits
 
     def ticket(self):
         with self.cv:
             self.next += 1
+            self.arrived[self.next - 1] = time.monotonic()
             return self.next - 1
 
     def wait(self, t):
         with self.cv:
             while self.serving != t:
                 self.cv.wait()
+            self.arrived.pop(t, None)
 
     def done(self):
         with self.cv:
+            self.arrived.pop(self.serving, None)
             self.serving += 1
             self.cv.notify_all()
+
+    def waiting(self):
+        """(requests waiting for their turn, seconds the oldest has waited)."""
+        with self.cv:
+            ts = [v for k, v in self.arrived.items() if k != self.serving]
+            return len(ts), (time.monotonic() - min(ts)) if ts else 0.0
 
 
 _turns = {}
@@ -106,9 +132,12 @@ def ensure(name, log=print):
         r = config.recipe(name)
         if bays.pick_gpus(r) is None:
             held = holds()
+            now = time.time()
             with _inflight_lock:
-                candidates = [b for b in bays.bays()
-                              if b["recipe"] not in held and not _inflight.get(b["recipe"])]
+                running = bays.bays()
+                recent = {b["recipe"]: now - _last_used.get(b["recipe"], b["started"]) for b in running}
+                candidates = [b for b in running if b["recipe"] not in held and not _inflight.get(b["recipe"])
+                              and recent[b["recipe"]] >= MIN_RESIDENCY_S]
                 candidates.sort(key=lambda b: _last_used.get(b["recipe"], b["started"]))
                 victims, free = [], set()
                 for v in candidates:
@@ -117,12 +146,22 @@ def ensure(name, log=print):
                     if bays.pick_gpus(r, free=free) is not None:
                         break
                 else:
-                    raise RuntimeError(f"can't fit {name}: held or busy: "
-                                       f"{', '.join(b['recipe'] for b in bays.bays()) or 'none'}")
+                    why = []
+                    for b in running:
+                        n = b["recipe"]
+                        if n in held:
+                            why.append(f"{n} is held (hangar release {n})")
+                        elif _inflight.get(n):
+                            why.append(f"{n} is answering {_inflight[n]} request(s)")
+                        elif recent[n] < MIN_RESIDENCY_S:
+                            why.append(f"{n} is in use (last request {recent[n]:.0f} s ago; it can be swapped out "
+                                       f"after {MIN_RESIDENCY_S:.0f} s idle)")
+                    raise RuntimeError(f"can't fit {name}: " + ("; ".join(why) or "no GPU for it"))
                 _stopping.update(v["recipe"] for v in victims)
             try:
                 for v in victims:
                     log(f"swap: stopping {v['recipe']} for {name}")
+                    obs.event("swap")
                     bays.down(v["recipe"])
             finally:
                 with _inflight_lock:
@@ -149,6 +188,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         pass
+
+    def handle_one_request(self):
+        global _active
+        with _active_lock:
+            _active += 1
+        try:
+            super().handle_one_request()
+        finally:
+            with _active_lock:
+                _active -= 1
+            if _draining.is_set():
+                self.close_connection = True
 
     def _json(self, code, obj):
         b = json.dumps(obj).encode()
@@ -183,7 +234,20 @@ class Handler(BaseHTTPRequestHandler):
                      "status": "up" if n in up else "parked"} for n in config.recipe_names()]
             return self._json(200, {"object": "list", "data": data})
         if path in ("/health", "/"):
-            return self._json(200, {"status": "ok", "up": [b["recipe"] for b in bays.bays()]})
+            return self._json(200, {"status": "draining" if _draining.is_set() else "ok",
+                                    "up": [b["recipe"] for b in bays.bays()]})
+        if path == "/hangar/status":
+            return self._json(200, status())
+        if path == "/metrics":
+            st = status()
+            text = obs.metrics(st["up"], {m: (q["waiting"], q["oldest_wait_s"]) for m, q in st["queues"].items()},
+                               st["inflight"]).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(text)))
+            self.end_headers()
+            self.wfile.write(text)
+            return
         # /props etc: pass to the model named in ?model=, or the only one that is up. GET never starts a model.
         q = dict(x.split("=", 1) for x in self.path.partition("?")[2].split("&") if "=" in x)
         up = bays.bays()
@@ -226,11 +290,14 @@ class Handler(BaseHTTPRequestHandler):
         self._chunk(b"data: [DONE]\n\n")
         self.wfile.write(b"0\r\n\r\n")
 
-    def _open(self, name, body, start, turn=None, gone=lambda: False):
+    def _open(self, name, body, start, turn=None, gone=lambda: False, rec=None):
         """Start the model if needed and send the request on: ((response, connection), None) or (None, (code, json)).
         With a turn (queue, ticket), first wait for it. A client that left (gone()) is not sent on."""
         if turn:
+            t0 = time.monotonic()
             turn[0].wait(turn[1])
+            if rec is not None:
+                rec["wait_s"] = round(time.monotonic() - t0, 3)
         if gone():
             return None, (499, {"error": "the client left while it waited"})
         try:
@@ -254,13 +321,13 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
             return None, (502, {"error": f"{name}: {e}"})
 
-    def _open_with_heartbeat(self, name, body, start, turn=None):
+    def _open_with_heartbeat(self, name, body, start, turn=None, rec=None):
         """_open for a streaming request. If the engine hasn't answered in HEARTBEAT_S, send the 200 and SSE headers and
         a comment line every HEARTBEAT_S while it waits. Returns (opened, error, headers_sent)."""
         box = {}
 
         def run():
-            r = self._open(name, body, start, turn, gone=lambda: box.get("gone", False))
+            r = self._open(name, body, start, turn, gone=lambda: box.get("gone", False), rec=rec)
             with lock:
                 box["r"] = r
                 if box.get("gone") and r[0]:       # the client left while it waited: don't keep the engine busy
@@ -298,16 +365,24 @@ class Handler(BaseHTTPRequestHandler):
         q = turns(name) if start else None      # GETs (/props) don't run inference: they don't queue
         turn = (q, q.ticket()) if q else None
         waiter = None
+        stream = start and _wants_stream(body)
+        t0 = time.monotonic()
+        rec = {"model": name, "path": self.path.split("?")[0], "stream": stream, "status": 0, "wait_s": None,
+               "ttfb_s": None, "duration_s": None, "bytes": 0}
+        tail = b""
         try:
-            if start and _wants_stream(body):
-                opened, err, sent, waiter = self._open_with_heartbeat(name, body, start, turn)
+            if stream:
+                opened, err, sent, waiter = self._open_with_heartbeat(name, body, start, turn, rec)
             else:
-                opened, err = self._open(name, body, start, turn)
+                opened, err = self._open(name, body, start, turn, rec=rec)
             if err:
+                rec["status"] = err[0]
                 if sent:
                     return self._sse_error(err[0], err[1]["error"])
                 return self._json(*err)
             resp, conn = opened
+            rec["status"] = resp.status
+            rec["ttfb_s"] = round(time.monotonic() - t0, 3)
             if sent and resp.status != 200:    # the engine refused it after the 200 went out
                 detail = resp.read().decode(errors="replace")[:2000]
                 conn.close()
@@ -322,14 +397,25 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
             while chunk := resp.read1(65536):
                 self._chunk(chunk)
-            self.wfile.write(b"0\r\n\r\n")
+                rec["bytes"] += len(chunk)
+                tail = (tail + chunk)[-8192:]
             conn.close()
+            if start:                # logged before the last chunk, so a client that has its answer finds the line
+                rec["duration_s"] = round(time.monotonic() - t0, 3)
+                if u := obs.usage(tail):
+                    rec["usage"] = u
+                obs.record(rec)
+                rec["logged"] = True
+            self.wfile.write(b"0\r\n\r\n")
         except _ClientGone as e:     # left while it waited: its turn passes on once the waiting thread has run
             self.close_connection = True
             waiter = e.thread
+            rec["status"] = 499
         except OSError:
             if sent:                 # engine or client went away mid-stream: end the response
                 self.close_connection = True
+            rec["status"] = rec["status"] if rec["bytes"] else 499
+            rec["error"] = "connection closed mid-response"
         finally:
             if turn:
                 if waiter is not None:
@@ -340,14 +426,111 @@ class Handler(BaseHTTPRequestHandler):
                 if _inflight.get(name):
                     _inflight[name] -= 1
             _last_used[name] = time.time()
+            if start and not rec.get("logged"):
+                rec["duration_s"] = round(time.monotonic() - t0, 3)
+                if u := obs.usage(tail):
+                    rec["usage"] = u
+                obs.record(rec)
+
+
+def status():
+    """What the running proxy is doing: models up, requests in progress, queues on serial engines."""
+    with _inflight_lock:
+        inflight = {m: n for m, n in _inflight.items() if n}
+        qs = {m: q for m, q in _turns.items() if q}
+    queues = {}
+    for m, q in qs.items():
+        n, oldest = q.waiting()
+        queues[m] = {"waiting": n, "oldest_wait_s": round(oldest, 1)}
+    up = [b["recipe"] for b in bays.bays() if b.get("ready", True)]
+    return {"up": up, "inflight": inflight, "queues": queues, "draining": _draining.is_set(),
+            "uptime_s": round(time.time() - obs.STARTED), "held": sorted(holds())}
+
+
+def watchdog_round(fails, log=print):
+    """One watchdog pass: clean up bays whose engine exited (and anything it left running, which would keep the GPU
+    busy), and stop bays whose health check failed HEALTH_FAILS times in a row. The next request starts them again."""
+    for b in bays.states():
+        n = b["recipe"]
+        if n in _stopping:
+            continue
+        if not bays.is_alive(b):
+            log(f"{time.strftime('%T')} watchdog: {n} exited; cleaned up, the next request starts it")
+            obs.event("watchdog_exited")
+            bays.reap(b)
+            fails.pop(n, None)
+            continue
+        if not b.get("ready"):
+            continue
+        if bays.healthy(b):
+            fails.pop(n, None)
+            continue
+        fails[n] = fails.get(n, 0) + 1
+        if fails[n] >= HEALTH_FAILS and _swap.acquire(timeout=1):
+            try:
+                if not _inflight.get(n):
+                    log(f"{time.strftime('%T')} watchdog: {n} failed {fails[n]} health checks in a row; stopping it, "
+                        "the next request starts it")
+                    obs.event("watchdog_stopped")
+                    bays.down(n)
+                    fails.pop(n, None)
+            finally:
+                _swap.release()
+
+
+def watchdog(stop, log=print):
+    fails = {}
+    while not stop.wait(WATCHDOG_S):
+        try:
+            watchdog_round(fails, log)
+        except Exception as e:  # noqa: BLE001 - the watchdog must keep running
+            log(f"{time.strftime('%T')} watchdog: {e}")
+
+
+def _listener(host, port):
+    """The listening socket: systemd's (socket activation: it outlives restarts) or our own."""
+    if os.environ.get("LISTEN_PID") == str(os.getpid()) and int(os.environ.get("LISTEN_FDS", 0)) >= 1:
+        sock = socket.socket(fileno=3)
+        addr = sock.getsockname()[0]
+        if addr not in ("127.0.0.1", "::1"):
+            raise SystemExit(f"hangar only serves on localhost; the systemd socket listens on {addr}")
+        return sock, True
+    srv = ThreadingHTTPServer((host, port), Handler)
+    return srv.socket, False
+
 
 def serve(port=8081, host="127.0.0.1"):
     if host not in ("127.0.0.1", "::1", "localhost"):
         raise SystemExit("hangar only binds to localhost; use an SSH tunnel to reach it from another machine")
-    srv = ThreadingHTTPServer((host, port), Handler)
+    sock, activated = _listener(host, port)
+    srv = ThreadingHTTPServer(sock.getsockname()[:2], Handler, bind_and_activate=False)
+    srv.socket.close()
+    srv.socket = sock
     srv.daemon_threads = True
-    print(f"hangar on http://{host}:{port}/v1  models: {', '.join(config.recipe_names())}", flush=True)
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
+    port = sock.getsockname()[1]
+    (config.HOME / "serve.json").parent.mkdir(parents=True, exist_ok=True)
+    (config.HOME / "serve.json").write_text(json.dumps({"port": port, "pid": os.getpid()}))
+    stop = threading.Event()
+
+    def on_signal(*_):
+        if not _draining.is_set():
+            _draining.set()
+            threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, on_signal)
+    threading.Thread(target=watchdog, args=(stop,), daemon=True).start()
+    print(f"hangar on http://{host}:{port}/v1{' (systemd socket)' if activated else ''}  "
+          f"models: {', '.join(config.recipe_names())}", flush=True)
+    srv.serve_forever()
+    stop.set()
+    srv.server_close()           # our copy of the socket: under systemd, new connections now wait for the next process
+    deadline = time.monotonic() + DRAIN_S
+    while time.monotonic() < deadline:
+        with _active_lock:
+            n = _active
+        if not n:
+            break
+        print(f"{time.strftime('%T')} draining: {n} request(s) still running", flush=True)
+        time.sleep(min(5.0, max(0.1, deadline - time.monotonic())))
+    print(f"{time.strftime('%T')} stopped", flush=True)

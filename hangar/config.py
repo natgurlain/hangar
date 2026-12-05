@@ -6,9 +6,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HOME = Path(os.environ.get("HANGAR_HOME", ROOT / "work"))
-RECIPES = Path(os.environ.get("HANGAR_RECIPES", ROOT / "recipes"))
-ENGINES = Path(os.environ.get("HANGAR_ENGINES", ROOT / "engines"))
+# A git checkout keeps recipes/, engines/ and tools/ next to the package; an installed package ships them in _data.
+CHECKOUT = (ROOT / "recipes").is_dir() and (ROOT / "hangar.sh").exists()
+DATA = ROOT if CHECKOUT else Path(__file__).resolve().parent / "_data"
+_XDG_DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+_XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+HOME = Path(os.environ.get("HANGAR_HOME", ROOT / "work" if CHECKOUT else _XDG_DATA / "hangar"))
+RECIPES = Path(os.environ.get("HANGAR_RECIPES", DATA / "recipes"))
+ENGINES = Path(os.environ.get("HANGAR_ENGINES", DATA / "engines"))
+# Your own recipes and engines: added to the bundled ones, and a file of the same name replaces the bundled one.
+# Upgrades never touch this folder.
+USER = Path(os.environ.get("HANGAR_CONFIG", _XDG_CONFIG / "hangar"))
 
 NAME_RX = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 SHA_RX = re.compile(r"^[0-9a-f]{64}$")
@@ -108,9 +116,18 @@ def _load(path):
         raise ConfigError(f"{path}: {e}") from None
 
 
+def _files(kind):
+    """name -> path of every recipe or engine: the bundled ones, then the user's, which replace bundled ones."""
+    out = {}
+    for d in ((RECIPES if kind == "recipes" else ENGINES), USER / kind):
+        for p in sorted(d.glob("*.toml")):
+            out[p.stem] = p
+    return out
+
+
 def engines():
     out = {}
-    for p in sorted(ENGINES.glob("*.toml")):
+    for p in _files("engines").values():
         d = _load(p)
         steps = d.get("steps") or [s for s in (d.get("configure"), d.get("build")) if s]
         e = Engine(name=d["name"], repo=d.get("repo", ""), binary=d.get("binary", ""), steps=steps,
@@ -126,9 +143,9 @@ def engines():
 def recipe(name):
     if not NAME_RX.match(name or ""):
         raise ConfigError(f"bad recipe name: {name!r}")
-    p = RECIPES / f"{name}.toml"
-    if not p.exists():
-        raise ConfigError(f"no recipe '{name}' in {RECIPES} (have: {', '.join(recipe_names())})")
+    p = _files("recipes").get(name)
+    if not p:
+        raise ConfigError(f"no recipe '{name}' in {RECIPES} or {USER / 'recipes'} (have: {', '.join(recipe_names())})")
     d = _load(p)
     if d.get("name") != name:
         raise ConfigError(f"{p}: name must be '{name}'")
@@ -169,14 +186,14 @@ def recipe(name):
 
 
 def recipe_names():
-    return sorted(p.stem for p in RECIPES.glob("*.toml"))
+    return sorted(_files("recipes"))
 
 
 def values(recipe, eng, **extra):
     """Placeholders every template can use."""
     src = eng.src(recipe.commit)
     v = {"name": recipe.name, "src": str(src), "python": str(src / ".venv" / "bin" / "python"),
-         "dir": str(recipe.model_dir()), "hangar": str(ROOT), "run": str(HOME / "run")}
+         "dir": str(recipe.model_dir()), "hangar": str(DATA), "run": str(HOME / "run")}
     v.update({f"file:{role}": str(spec.local(recipe.store or recipe.name)) for role, spec in recipe.files.items()})
     v.update(extra)
     return v
