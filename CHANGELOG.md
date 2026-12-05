@@ -16,8 +16,8 @@ Running unattended.
   `hangar status`.
 - Install with `uv tool install git+https://github.com/natgurlain/hangar`; recipes, engines and tools ship in the
   package. Your own recipes and engines go in `~/.config/hangar`. Added `hangar upgrade` and `hangar --version`.
-- Qwen4 on Strata: conversations kept on disk across restarts and swaps (`--conversation-spill-persist`), 16 in RAM,
-  and thinking capped at 16,384 tokens.
+- Qwen4 on Strata: conversations the RAM cache drops (16 kept there) go to disk instead of being lost, and what is
+  on disk survives restarts and swaps (`--conversation-spill-persist`); thinking capped at 16,384 tokens.
 - `tests/smoke.py`: checks a live endpoint.
 
 ## 0.1.0

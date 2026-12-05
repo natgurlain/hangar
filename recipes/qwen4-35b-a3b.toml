@@ -51,9 +51,9 @@ flags = ["--pack", "{dir}/strata/pack-trunk40", "--native", "{dir}/strata/Qwen4-
          # then has to be read again from scratch (40 s at 100K). Skip short requests; keep up to 16 conversations.
          "--conversation-cache-mib", "24576", "--conversation-cache-slots", "16",
          "--conversation-cache-min-tokens", "1024",
-         # Conversations the RAM cache drops go to disk instead, in the store, and are kept across restarts and model
-         # swaps (the folder is tied to the model's fingerprint), so an agent's next turn reads them back, not its whole
-         # prompt again.
+         # Conversations the RAM cache drops go to disk instead of being lost, in the store. What is on disk survives
+         # restarts and model swaps (the folder is tied to the model's fingerprint); what is still in RAM when the
+         # engine stops does not (Strata writes to disk only on eviction).
          "--conversation-spill-dir", "{dir}/strata/conversations", "--conversation-spill-mib", "65536",
          "--conversation-spill-persist"]
 default_profile = "256k"
