@@ -571,6 +571,22 @@ class TestProduction(Env):
             os.environ[k] = str(v)
             self.addCleanup(os.environ.pop, k, None)
 
+    def test_down_waits_for_requests_in_progress(self):
+        from hangar import __main__ as cli
+        busy = {"inflight": {"a": 1}, "queues": {"a": {"waiting": 1}}}
+        idle = {"inflight": {}, "queues": {"a": {"waiting": 0}}}
+        seen = iter([busy, busy, idle])
+        slept = []
+        real = cli._serve_status
+        cli._serve_status = lambda: next(seen)
+        self.addCleanup(setattr, cli, "_serve_status", real)
+        self.assertTrue(cli._wait_idle("a", limit_s=60, sleep=slept.append))
+        self.assertEqual(len(slept), 2)                        # polled until a had nothing running or queued
+        cli._serve_status = lambda: busy
+        self.assertFalse(cli._wait_idle("a", limit_s=0, sleep=slept.append))   # gives up at the limit
+        cli._serve_status = lambda: None
+        self.assertTrue(cli._wait_idle("a", limit_s=60, sleep=slept.append))   # no endpoint: nothing to wait for
+
     def test_a_model_in_use_is_not_swapped_out(self):
         self.recipe("a")
         self.recipe("b")

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `hangar down <model>` waits until the endpoint has no request running or queued for that model (up to
+  `HANGAR_DRAIN_S`), so stopping it no longer cuts off a reply in progress; `--now` skips the wait.
+
 ## 0.2.0 (2026-12-05)
 
 Running unattended.

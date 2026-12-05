@@ -3,7 +3,7 @@
   hangar ls                         recipes, and which are up
   hangar setup <model>              build its pinned engine, download and verify its files
   hangar up <model> [profile] [--gpu 0,1]
-  hangar down <model>|all
+  hangar down <model>|all [--now]   waits for the endpoint's requests to that model to finish (--now: don't)
   hangar status                     bays, GPUs, memory
   hangar log <model>                follow a model's server log
   hangar fit <model> [--vram MiB] [--kv q8_0] [--slots N]
@@ -18,6 +18,7 @@
 import argparse
 import json
 import os
+import time
 import urllib.request
 import shutil
 import subprocess
@@ -52,7 +53,30 @@ def cmd_up(a):
 def cmd_down(a):
     names = [b["recipe"] for b in bays.bays()] if a.model == "all" else [a.model]
     for n in names:
+        if not a.now:
+            _wait_idle(n)
         print(("stopped " if bays.down(n) else "not running: ") + n)
+
+
+def _wait_idle(name, limit_s=None, poll_s=2.0, sleep=time.sleep):
+    """Wait until the endpoint has no request running or queued for `name`, so stopping it cuts nobody off (a client
+    gets "this instance is draining" for a request its engine dropped). Returns at once without an endpoint; gives up
+    after limit_s (HANGAR_DRAIN_S). A request that arrives right as the engine stops can still fail."""
+    limit_s = proxy.DRAIN_S if limit_s is None else limit_s
+    t0, said = time.monotonic(), False
+    while True:
+        st = _serve_status()
+        busy = st and (st["inflight"].get(name, 0) + st["queues"].get(name, {}).get("waiting", 0))
+        if not busy:
+            return True
+        if time.monotonic() - t0 >= limit_s:
+            print(f"{name}: still busy after {limit_s:.0f} s, stopping it anyway")
+            return False
+        if not said:
+            print(f"{name}: waiting for {busy} request(s) to finish (Ctrl+C, then hangar down {name} --now, to skip)",
+                  flush=True)
+            said = True
+        sleep(poll_s)
 
 
 def cmd_status(a):
@@ -187,7 +211,8 @@ def main(argv=None):
     x = s.add_parser("setup"); x.add_argument("model"); x.set_defaults(f=cmd_setup)
     x = s.add_parser("up"); x.add_argument("model"); x.add_argument("profile", nargs="?"); x.add_argument("--gpu")
     x.set_defaults(f=cmd_up)
-    x = s.add_parser("down"); x.add_argument("model"); x.set_defaults(f=cmd_down)
+    x = s.add_parser("down"); x.add_argument("model"); x.add_argument("--now", action="store_true")
+    x.set_defaults(f=cmd_down)
     s.add_parser("status").set_defaults(f=cmd_status)
     x = s.add_parser("log"); x.add_argument("model"); x.set_defaults(f=cmd_log)
     x = s.add_parser("fit"); x.add_argument("model"); x.add_argument("--vram", type=int)
