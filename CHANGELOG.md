@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `qwen4-35b-a3b` moves to Strata's unified sm_86 main (`6328e2f1`) with DFlash2 drafting and prompt-lookup windows
+  up to 64 tokens. On an RTX 3090 at 256k: code edits 970 / 543 tok/s (was 483 / 401), new code 377 (302), prose 266
+  (250); MATH-500 unchanged at 470/500. The engine build now sets `-DSTRATA_WINDOW_MAX_T=64`. Saved conversations
+  start a new folder for this pin, so long chats are read again once after the upgrade.
 - `hangar down <model>` waits until the endpoint has no request running or queued for that model (up to
   `HANGAR_DRAIN_S`), so stopping it no longer cuts off a reply in progress; `--now` skips the wait.
 

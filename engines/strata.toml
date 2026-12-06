@@ -7,7 +7,9 @@ steps = [
   ["python3", "-m", "venv", "{src}/.venv"],
   ["{src}/.venv/bin/pip", "install", "-q", "-r", "{src}/terminal/requirements.txt"],
   ["cmake", "-B", "{src}/build-q4", "-S", "{src}/engine", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-   "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_GEOMETRY=q4_lite", "-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}"],
+   "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_GEOMETRY=q4_lite", "-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}",
+   # verify windows up to 64 tokens: long prompt-lookup drafts on code edits (--lookup-max-t 64)
+   "-DSTRATA_WINDOW_MAX_T=64"],
   ["cmake", "--build", "{src}/build-q4", "-j", "{jobs}"],
   # the image encoder (CPU)
   ["cmake", "-B", "{src}/build-vision", "-S", "{src}/terminal/tools/vision", "-DCMAKE_BUILD_TYPE=Release"],
