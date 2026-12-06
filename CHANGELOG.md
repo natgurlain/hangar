@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `qwen4-35b-a3b` uses ISTA-DASLab's GSQ-RCO IQ3_XXS quant (14.0 GB on the GPU): 512k context with every expert in
+  VRAM is now the default profile (21.7 GB); `256k` stays and `1m` (expert cache auto, about half the speed) is new.
+  Speed matches UD-IQ4_XS except about 10% slower on copy-heavy code edits; MATH-500 466/500 vs 470 (noise).
 - `qwen4-35b-a3b` moves to Strata's unified sm_86 main (`6328e2f1`) with DFlash2 drafting and prompt-lookup windows
   up to 64 tokens. On an RTX 3090 at 256k: code edits 970 / 543 tok/s (was 483 / 401), new code 377 (302), prose 266
   (250); MATH-500 unchanged at 470/500. The engine build now sets `-DSTRATA_WINDOW_MAX_T=64`. Saved conversations

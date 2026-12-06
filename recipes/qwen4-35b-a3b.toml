@@ -1,10 +1,13 @@
-# Qwen4-35B-A3B (Qwen, Apache 2.0) on Strata's unified sm_86 main: every expert in VRAM, the 20B engram in RAM,
-# DFlash2 block drafting plus prompt-lookup / suffix drafts up to 64 tokens, images on a CPU encoder.
-# Measured on an RTX 3090, 256k, thinking off, greedy, median of 3 (the fork's bench/qwen4-sm86-board workloads):
-#   code edit (rename / refactor, the answer repeats the prompt) 970 / 543 tok/s, new code 377, prose 266; 24.0 GB VRAM.
-#   The previous pin (a8f45982, MTP drafting) on the same runs: 483 / 401, 302, 250.
-#   MATH-500 (thinking off, 4,096 tokens, temperature 0.6): 470/500, the same as the previous pin.
-# The mainline llama.cpp build of the same files is `qwen4-35b-a3b-llamacpp`.
+# Qwen4-35B-A3B (Qwen, Apache 2.0) as ISTA-DASLab's GSQ-RCO IQ3_XXS quant (14.0 GB on the GPU, 3.25 bits per weight)
+# on Strata's unified sm_86 main: every expert in VRAM up to 512k, the 20B engram in RAM, DFlash2 block drafting plus
+# prompt-lookup / suffix drafts up to 64 tokens, images on a CPU encoder.
+# Measured on an RTX 3090, thinking off, greedy (the fork's bench/qwen4-sm86-board workloads):
+#   256k, median of 3: code edit (rename / refactor, the answer repeats the prompt) 889 / 523 tok/s, new code 391,
+#     prose 272; 18.7 GB VRAM. UD-IQ4_XS on the same engine: 990 / 543, 381, 269; 24.0 GB.
+#   512k (every expert still in VRAM), 1 run: 755 / 483, 374, 264; 21.7 GB.
+#   1m (expert cache auto, 2,914 of 10,240 experts off the GPU), 1 run: 330 / 201, 161, 133; 24.1 GB.
+#   MATH-500 (thinking off, 4,096 tokens, temperature 0.6): 466/500; UD-IQ4_XS 470 (within run-to-run noise).
+# The mainline llama.cpp build of the UD-IQ4_XS files is `qwen4-35b-a3b-llamacpp`.
 name = "qwen4-35b-a3b"
 store = "qwen4-35b-a3b"
 engine = "strata"
@@ -14,29 +17,31 @@ min_vram_mib = 23000
 env = { STRATA_NO_ARENA_THP = "1", STRATA_GDN_SPLIT = "16", STRATA_MOE_SH9 = "0" }
 
 [files]
-model  = { hf = "unsloth/Qwen4-35B-A3B-GGUF", rev = "85a51187d937d87d799be9a10fa30732ee31432c", path = "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", sha256 = "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c" }
+# the GSQ-RCO quant from alesha-pro's pack (its control vector, which removes refusals, is not used here)
+model  = { hf = "alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF", rev = "f84c8d506fbfb2dc95ce16202238af8eb8017c5e", path = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", sha256 = "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d" }
+# the engram (per-layer embeddings): the same bytes as the pack's ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf
 engram = { hf = "unsloth/Qwen4-35B-A3B-GGUF", rev = "85a51187d937d87d799be9a10fa30732ee31432c", path = "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" }
-# the DFlash2 drafter, packed for Strata (q4_0, 4-way selector), from alesha-pro's turnkey pack
+# the DFlash2 drafter, packed for Strata (q4_0, 4-way selector), from the same pack
 dflash2 = { hf = "alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF", rev = "f84c8d506fbfb2dc95ce16202238af8eb8017c5e", path = "dflash2-q4_0-sel4.pack", sha256 = "5998c27230a728413d0011a3f9522ea9f856b1ccd8d7f078c4a3335b62ff008b" }
 mmproj = { hf = "unsloth/Qwen4-35B-A3B-GGUF", rev = "85a51187d937d87d799be9a10fa30732ee31432c", path = "mmproj-F16.gguf", sha256 = "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6" }
 
 # Strata reads its own formats. `hangar setup` makes them once, in the store, after the downloads.
 [[prepare]]   # the 40-layer trunk, without the in-file MTP layer
-out = "strata/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf"
+out = "strata/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-trunk40.gguf"
 cmd = ["{python}", "-I", "{src}/terminal/tools/qwen4_split_gguf.py", "--gguf", "{file:model}", "--out", "{out}"]
 
 [[prepare]]   # the dense weights; --compat-bf16 rounds the small Q8_0 tensors the packer can't take as they are
-out = "strata/pack-trunk40"
-cmd = ["{python}", "-I", "{src}/terminal/tools/iq_pack.py", "--gguf", "{dir}/strata/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf",
+out = "strata/pack-iq3xxs"
+cmd = ["{python}", "-I", "{src}/terminal/tools/iq_pack.py", "--gguf", "{dir}/strata/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-trunk40.gguf",
        "--out", "{out}", "--compat-bf16"]
 
-[[prepare]]   # the order experts fill the VRAM cache
+[[prepare]]   # the order experts fill the VRAM cache (matters only when they do not all fit: the 1m profile)
 out = "strata/expert-profile-40x256.bin"
 cmd = ["{python}", "-I", "{hangar}/tools/strata_expert_profile.py", "--strata", "{src}", "--layers", "40",
        "--experts", "256", "--out", "{out}"]
 
 [serve]
-flags = ["--pack", "{dir}/strata/pack-trunk40", "--native", "{dir}/strata/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf",
+flags = ["--pack", "{dir}/strata/pack-iq3xxs", "--native", "{dir}/strata/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-trunk40.gguf",
          "--ple-gguf", "{file:engram}", "--ple-io", "ram", "--kv", "int8", "--vram-reserve-mib", "128",
          "--expert-profile", "{dir}/strata/expert-profile-40x256.bin",
          # DFlash2 drafts up to 8 tokens a round; prompt-lookup and suffix drafts take windows of up to 64 when the
@@ -53,13 +58,13 @@ flags = ["--pack", "{dir}/strata/pack-trunk40", "--native", "{dir}/strata/Qwen4-
          # Conversations the RAM cache drops go to disk instead of being lost, in the store. What is on disk survives
          # restarts and model swaps (the folder is tied to the model's fingerprint); what is still in RAM when the
          # engine stops does not (Strata writes to disk only on eviction).
-         # A folder per engine pin: an older build's saved caches are not read by a newer one.
-         "--conversation-spill-dir", "{dir}/strata/conversations-6328e2f1", "--conversation-spill-mib", "65536",
+         # A folder per engine pin and quant: saved caches of other weights or an older build are not read.
+         "--conversation-spill-dir", "{dir}/strata/conversations-iq3xxs-6328e2f1", "--conversation-spill-mib", "65536",
          "--conversation-spill-persist"]
-default_profile = "256k"
+default_profile = "512k"
 
 [serve.config]
-tokenizer = "{dir}/strata/pack-trunk40/tokenizer"
+tokenizer = "{dir}/strata/pack-iq3xxs/tokenizer"
 # Thinking is wrapped up after this many tokens and the model answers. Over 513 agent turns the median was 405 and the
 # 90th percentile 2,341; this only ends runaway turns (some ran 24K-48K tokens, up to 3 minutes). A budget the client
 # sends overrides it.
@@ -71,4 +76,7 @@ ctx = 262144
 flags = ["--expert-cache", "10240"]          # all 40 x 256 experts in VRAM
 [profiles.512k]
 ctx = 524288
-flags = ["--expert-cache", "auto"]           # the cache takes what the larger KV leaves (not re-measured on main)
+flags = ["--expert-cache", "10240"]          # still every expert in VRAM with this quant (21.7 GB)
+[profiles.1m]
+ctx = 1048576
+flags = ["--expert-cache", "auto"]           # 2,914 experts off the GPU: about half the speed
