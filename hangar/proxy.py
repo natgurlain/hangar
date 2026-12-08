@@ -45,6 +45,14 @@ _stopping = set()
 LOCAL = ("127.0.0.1", "localhost", "::1")
 
 
+def _hosts(extra):
+    """Names a request may be addressed to: localhost, plus the exact names in HANGAR_ALLOWED_HOSTS (comma-separated)."""
+    return frozenset(LOCAL) | {h.strip().lower() for h in extra.split(",") if h.strip()}
+
+
+ALLOWED = _hosts(os.environ.get("HANGAR_ALLOWED_HOSTS", ""))
+
+
 class Turns:
     """First come, first served, for a model whose engine runs one request at a time. A request takes a ticket when it
     arrives and holds its turn until its response has been sent; a request that leaves while it waits still gets its
@@ -210,13 +218,13 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def _allowed(self):
-        """Localhost Host header (DNS rebinding) and no cross-site browser request, on every verb."""
-        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
-        if host not in LOCAL:
+        """A known Host header (DNS rebinding) and no cross-site browser request, on every verb."""
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+        if host not in ALLOWED:
             self._json(403, {"error": "host not allowed"})
             return False
         origin = self.headers.get("Origin")
-        if origin and origin.split("//")[-1].rsplit(":", 1)[0].strip("[]") not in LOCAL:
+        if origin and origin.split("//")[-1].rsplit(":", 1)[0].strip("[]").lower() not in ALLOWED:
             self._json(403, {"error": "origin not allowed"})
             return False
         if self.headers.get("Sec-Fetch-Site") == "cross-site":

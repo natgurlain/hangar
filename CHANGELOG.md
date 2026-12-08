@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `HANGAR_ALLOWED_HOSTS`: extra names the endpoint answers to besides localhost, for use behind a private network
+  such as Tailscale. hangar still listens on localhost only.
 - `qwen4-35b-a3b` uses ISTA-DASLab's GSQ-RCO IQ3_XXS quant (14.0 GB on the GPU): 512k context with every expert in
   VRAM is now the default profile (21.7 GB); `256k` stays and `1m` (expert cache auto, about half the speed) is new.
   Speed matches UD-IQ4_XS except about 10% slower on copy-heavy code edits; MATH-500 466/500 vs 470 (noise).

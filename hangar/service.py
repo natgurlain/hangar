@@ -15,7 +15,8 @@ from . import config, proxy
 
 UNIT_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "systemd" / "user"
 PASS_ENV = ("HANGAR_HOME", "HANGAR_RECIPES", "HANGAR_ENGINES", "HANGAR_CONFIG", "HANGAR_HEADROOM_MIB",
-            "HANGAR_MIN_RESIDENCY_S", "HANGAR_DRAIN_S", "HANGAR_WATCHDOG_S", "HANGAR_BASE_PORT", "HF_HUB_DISABLE_XET")
+            "HANGAR_MIN_RESIDENCY_S", "HANGAR_DRAIN_S", "HANGAR_WATCHDOG_S", "HANGAR_BASE_PORT", "HANGAR_ALLOWED_HOSTS",
+            "HF_HUB_DISABLE_XET")
 
 
 def _q(v):

@@ -67,6 +67,16 @@ with `?model=`, or leave it out when only one model is up. GET requests never st
 cross-site browser requests. That stops web pages and DNS rebinding from driving your GPU. Each bay's engine port gets
 a random API key that only the proxy knows, so the internal ports can't be used directly.
 
+**From your other machines.** hangar listens on localhost only and has no password, so put a private network in
+front of it. With Tailscale, allow the machine's name and forward the port to your tailnet:
+
+```sh
+HANGAR_ALLOWED_HOSTS=gpubox hangar install-service --port 8081   # comma-separated, exact names
+sudo tailscale serve --bg --tcp 8081 tcp://127.0.0.1:8081
+```
+
+Clients then use `http://gpubox:8081/v1`. Every device that can reach the port can use your models.
+
 ## Running it unattended
 
 * **Service.** `hangar install-service` writes two systemd user units. `hangar.socket` holds the port and

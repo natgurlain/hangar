@@ -17,6 +17,7 @@ import time
 import unittest
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -318,6 +319,16 @@ class TestBaysAndProxy(Env):
         self.assertEqual(self.call(port, "a")[0], 200)
         self.assertEqual(self.call(port, "b")[0], 200)
         self.assertEqual(sorted(g for b in bays.bays() for g in b["gpus"]), [0, 1])
+
+    def test_allowed_hosts(self):
+        port = self.start_proxy()
+        self.assertEqual(self.get(port, "/v1/models", headers={"Host": "gpubox:18081"})[0], 403)
+        with mock.patch.object(proxy, "ALLOWED", proxy._hosts(" GPUbox , box.example.ts.net,")):
+            for host, code in (("gpubox:18081", 200), ("GpuBox", 200), ("box.example.ts.net:18081", 200),
+                               ("127.0.0.1", 200), ("evil.example", 403), ("gpubox.evil.example", 403)):
+                self.assertEqual(self.get(port, "/v1/models", headers={"Host": host})[0], code, host)
+            self.assertEqual(self.get(port, "/v1/models", headers={"Host": "gpubox", "Origin": "https://evil.example"})[0], 403)
+        self.assertEqual(proxy._hosts(""), frozenset(proxy.LOCAL))
 
     def test_rejects_foreign_host_and_unknown_model(self):
         self.recipe("a")
