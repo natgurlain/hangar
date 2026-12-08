@@ -22,6 +22,11 @@ api_key_env = "STRATA_API_KEY"
 # One request at a time, and server.py's queue is a lock that waiting requests poll, not first come, first served.
 serial = true
 
+[patches]
+# Upstream's fix (Niko1221/Strata a16119da, in 0.2.29), not in the fork yet: a code fence glued to </think> left the whole
+# answer in the reasoning, so the reply was empty. GSQ-RCO IQ3_XXS writes that often.
+6328e2f1e9a0a959a34080ea510818c6107efbd3 = ["patches/strata-think-fence.patch"]
+
 # server.py reads the engine's command line from this JSON file. "{args}" is the recipe's and profile's flags.
 [config]
 exe = "{src}/build-q4/strata"

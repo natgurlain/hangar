@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `qwen4-35b-a3b`: fixes empty answers with thinking on. When the model ended its thinking right after a code block, the
+  whole answer stayed in the reasoning (4 of 40 short coding requests, now 0 of 40). Upstream's fix, applied as a patch: run
+  `hangar setup qwen4-35b-a3b`, then `hangar down qwen4-35b-a3b`; the next request starts it fixed.
+- Engine files can list `[patches]` for a pinned commit.
 - `HANGAR_ALLOWED_HOSTS`: extra names the endpoint answers to besides localhost, for use behind a private network
   such as Tailscale. hangar still listens on localhost only.
 - `qwen4-35b-a3b` uses ISTA-DASLab's GSQ-RCO IQ3_XXS quant (14.0 GB on the GPU): 512k context with every expert in

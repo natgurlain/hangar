@@ -134,7 +134,7 @@ kv_type = "q8_0"
 error, not passed through. Engines (`engines/*.toml`) say how to build and start each server. Several commits of one
 engine can live side by side, in `work/engines/<engine>-<commit>/`.
 
-Three more pieces, used by the Strata recipe:
+Four more pieces, used by the Strata recipe:
 
 * **`store`**: the folder under `work/models/` that holds a recipe's files. Recipes of the same model share one, so
   `qwen4-35b-a3b` (Strata) and `qwen4-35b-a3b-llamacpp` use one 34 GB download.
@@ -144,6 +144,8 @@ Three more pieces, used by the Strata recipe:
 * **Engines configured by a JSON file**: an engine's `[config]` table is a template hangar fills and writes for each
   bay, passed to the server as `{engine_config}`. A list item `"{args}"` becomes the recipe's and profile's flags, and
   a recipe's `[serve.config]` is merged over the template.
+* **`[patches]`** in an engine file: fixes a pinned commit doesn't have yet, as patch files per full commit sha. `setup`
+  applies them after the checkout, and builds again when they change.
 
 **Recipes and engines are code.** They choose what gets built and run on your machine. Only use ones you've read.
 hangar refuses unpinned commits, non-https sources, and loader variables (`LD_*`, `DYLD_*`) in `env`, but it can't

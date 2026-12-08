@@ -43,6 +43,8 @@ class Engine:
     # The server runs one request at a time and its own queue is not first come, first served: hangar's proxy sends
     # it one request at a time, in the order they arrived.
     serial: bool = False
+    # Fixes not in a pinned commit yet: full commit sha -> patch files, applied in order by `hangar setup`.
+    patches: dict = field(default_factory=dict)
 
     def src(self, commit):
         return HOME / "engines" / f"{self.name}-{commit[:12]}"
@@ -133,7 +135,8 @@ def engines():
         e = Engine(name=d["name"], repo=d.get("repo", ""), binary=d.get("binary", ""), steps=steps,
                    server=d["server"], health=d.get("health", "/health"), api_key_env=d.get("api_key_env", ""),
                    command=d.get("command", []), config=d.get("config", {}),
-                   serial=bool(d.get("serial", False)))
+                   serial=bool(d.get("serial", False)),
+                   patches={c: [p.parent / f for f in fs] for c, fs in d.get("patches", {}).items()})
         if e.repo and not e.repo.startswith("https://"):
             raise ConfigError(f"{p}: repo must be an https URL")
         out[e.name] = e

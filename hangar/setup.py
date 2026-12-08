@@ -178,7 +178,10 @@ def fetch(spec, recipe_name, log=print, tries=10):
 def build_engine(eng, commit, log=print):
     src = eng.src(commit)
     marker = src / ".hangar-built"
-    if marker.exists() and marker.read_text().strip() == commit:
+    patches = eng.patches.get(commit, [])
+    # the commit, then the hash of each patch: a new, changed or dropped patch builds again (incrementally)
+    built = "\n".join([commit] + [hashlib.sha256(p.read_bytes()).hexdigest() for p in patches])
+    if marker.exists() and marker.read_text().strip() == built:
         log(f"ok    {eng.name} @ {commit[:12]}")
         return src
     for tool in ("git", "cmake"):
@@ -190,13 +193,18 @@ def build_engine(eng, commit, log=print):
     if not config.COMMIT_RX.match(commit):
         raise SystemExit(f"{eng.name}: commit must be a git sha, got {commit!r}")
     subprocess.run(["git", "-C", str(src), "fetch", "-q", "origin", commit], check=False)
-    subprocess.run(["git", "-C", str(src), "checkout", "-q", "--detach", commit, "--"], check=True)
+    marker.unlink(missing_ok=True)
+    # -f drops the patches of an earlier build
+    subprocess.run(["git", "-C", str(src), "checkout", "-q", "-f", "--detach", commit, "--"], check=True)
+    for p in patches:
+        log(f"patch {p.name}")
+        subprocess.run(["git", "-C", str(src), "apply", str(p.resolve())], check=True)
     values = {"src": str(src), "cuda_arch": gpu.cuda_arch(), "jobs": str(os.cpu_count() or 4)}
     for step in eng.steps:
         cmd = config.expand(step, values)
         log("run   " + " ".join(cmd))
         subprocess.run(cmd, check=True, cwd=src, env=_build_env())
-    marker.write_text(commit)
+    marker.write_text(built)
     return src
 
 

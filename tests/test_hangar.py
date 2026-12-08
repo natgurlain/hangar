@@ -445,6 +445,33 @@ class TestPrepareAndConfigEngines(Env):
         setup.prepare(r, eng, log=lambda *a: None)
         self.assertEqual(counter.read_text(), "3")
 
+    def test_engine_patches_are_applied_and_rebuilt_when_they_change(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            repo, patch = d / "repo", d / "fix.patch"
+            repo.mkdir()
+            git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+            (repo / "a.txt").write_text("old\n")
+            for c in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "x"]):
+                subprocess.run(git + c, check=True)
+            sha = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+            fix = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+%s\n"
+            eng = config.Engine(name="e", repo=str(repo), binary="a.txt", steps=[], server=[], patches={sha: [patch]})
+            src, logs = d / "src", []
+            with mock.patch.object(config.Engine, "src", lambda self, commit: src), \
+                    mock.patch.object(setup.gpu, "cuda_arch", lambda: "86"), \
+                    mock.patch.object(setup.shutil, "which", lambda t: t):
+                for want in ("new", "newer"):
+                    patch.write_text(fix % want)
+                    setup.build_engine(eng, sha, logs.append)
+                    self.assertEqual((src / "a.txt").read_text(), want + "\n")
+                logs.clear()
+                setup.build_engine(eng, sha, logs.append)
+                self.assertTrue(logs[0].startswith("ok"), logs)
+                eng.patches = {}
+                setup.build_engine(eng, sha, logs.append)
+                self.assertEqual((src / "a.txt").read_text(), "old\n")
+
     def test_up_refuses_an_unprepared_recipe(self):
         self.prep_recipe()
         with self.assertRaisesRegex(RuntimeError, "not prepared"):
