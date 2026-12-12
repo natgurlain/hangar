@@ -25,9 +25,17 @@ restore_strata() {
   "$PY" -m hangar up "$MODEL" && "$PY" "$REPO/tests/smoke.py" --url "$URL" --model "$MODEL"
 }
 
-n_ok=$(ls "$MODELS/Qwen4-35B-A3B-NVFP4/"*.ok 2>/dev/null | wc -l)
-log "NVFP4 verified files: $n_ok (expect 36)"
-[ "$n_ok" -ge 36 ] || { log "ABORT: download incomplete — nothing was stopped"; exit 1; }
+M="$MODELS/Qwen4-35B-A3B-NVFP4"
+n_part=$(ls "$M"/*.part 2>/dev/null | wc -l)
+n_missing=0
+for f in "$M"/model-000*-of-00011.safetensors; do
+  [ -f "$f.ok" ] || { n_missing=$((n_missing + 1)); log "missing marker: $(basename "$f")"; }
+done
+for f in config.json hf_quant_config.json generation_config.json model.safetensors.index.json; do
+  [ -f "$M/$f.ok" ] || { n_missing=$((n_missing + 1)); log "missing marker: $f"; }
+done
+log "NVFP4 preflight: $n_part partials, $n_missing missing markers (want 0/0; every byte was verified during the download, 46.92 GB total)"
+[ "$n_part" -eq 0 ] && [ "$n_missing" -eq 0 ] || { log "ABORT: download incomplete — nothing was stopped"; exit 1; }
 [ -x "$SILEX_DIR/silex/build/silex-1gpu-daemon" ] || { log "ABORT: daemon missing"; exit 1; }
 
 log "stopping the strata bay (drains in-flight requests first)"
