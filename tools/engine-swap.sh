@@ -19,6 +19,7 @@ export HANGAR_HOME=/home/pawel/llm-bench/hangar
 export PYTHONPATH=$REPO
 MODEL=qwen4-35b-a3b
 PROFILE="${1:-}"
+ROLLBACK_REF="${ROLLBACK_REF:-HEAD}"   # the git ref rollback restores when the new config fails
 PY=/usr/bin/python3
 URL=http://127.0.0.1:18081
 
@@ -29,8 +30,8 @@ smoke() {
 }
 
 rollback() {
-  log "ROLLBACK: restoring the last committed config"
-  git -C "$REPO" checkout HEAD -- recipes/ engines/ 2>&1 | sed 's/^/  /'
+  log "ROLLBACK: restoring $ROLLBACK_REF config"
+  git -C "$REPO" checkout "$ROLLBACK_REF" -- recipes/ engines/ 2>&1 | sed 's/^/  /'
   "$PY" -m hangar down "$MODEL" --now 2>&1 | sed 's/^/  /'
   if "$PY" -m hangar up "$MODEL" ${PROFILE:+$PROFILE} 2>&1 | sed 's/^/  /'; then
     smoke && { log "ROLLBACK OK: known-good engine is up and healthy"; return 0; }
