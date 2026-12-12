@@ -5,11 +5,18 @@
 # per-commit directories (an old build is never overwritten), so rolling back is a git checkout plus a restart.
 # This script never commits anything; commit the new state yourself once the bench says it is good.
 #
-#   tools/engine-swap.sh [profile]        # default: the recipe's default_profile
+#   ROLLBACK_REF=<git ref> [WATCH_S=<seconds>] tools/engine-swap.sh [profile]
+#
+# ROLLBACK_REF is REQUIRED: the git ref rollback restores when the new config fails (e.g. the commit before the
+# config was committed). There is no default, because a bare run would otherwise "roll back" to HEAD, which may
+# already contain the config being tried. WATCH_S (default 0, off): after the swap, check the engine's health every
+# 30 s for that many seconds and roll back after 2 consecutive failures — catches an engine that dies after this
+# script finished (the watchdog alone would restart the NEW config). An intentional `hangar down` during the watch
+# also trips it: kill this job when you stop the model on purpose.
 #
 # Sequence: preflight (the new engine must already be built) -> drain and stop -> setup (build check, downloads,
 # prepare) -> start and wait for health -> smoke test through the proxy. Any failure after the stop rolls back:
-# git checkout HEAD -- recipes/ engines/, start the old engine, smoke it. Requests that arrive while the engine
+# git checkout ROLLBACK_REF -- recipes/ engines/, start the old engine, smoke it. Requests that arrive while the engine
 # is down are queued by the proxy (streaming ones get SSE heartbeats) or auto-start the model; a request that
 # lands mid-setup can get a 503 because prepare markers are mid-refresh — the caller retries.
 set -uo pipefail
@@ -19,7 +26,7 @@ export HANGAR_HOME=/home/pawel/llm-bench/hangar
 export PYTHONPATH=$REPO
 MODEL=qwen4-35b-a3b
 PROFILE="${1:-}"
-ROLLBACK_REF="${ROLLBACK_REF:-HEAD}"   # the git ref rollback restores when the new config fails
+ROLLBACK_REF="${ROLLBACK_REF:?set ROLLBACK_REF to the known-good git ref the rollback restores}"
 PY=/usr/bin/python3
 URL=http://127.0.0.1:18081
 
@@ -74,3 +81,35 @@ if ! smoke; then
   rollback; exit 1
 fi
 log "SWAP OK: $MODEL is up on the new config and healthy"
+
+# Optional post-swap watch (see the header): an engine that dies after this point would otherwise be restarted on
+# the NEW config by the watchdog; this restores ROLLBACK_REF instead.
+WATCH_S="${WATCH_S:-0}"
+if [ "$WATCH_S" -gt 0 ]; then
+  log "watching the new engine for ${WATCH_S}s (health every 30 s, rollback after 2 consecutive failures)"
+  end=$((SECONDS + WATCH_S))
+  fails=0
+  while [ "$SECONDS" -lt "$end" ]; do
+    sleep 30
+    state=$("$PY" - <<'EOF' || echo bad
+import sys
+sys.path.insert(0, "/home/pawel/repos/hangar")
+from hangar import bays
+b = bays.bay("qwen4-35b-a3b")
+print("ok" if b and b.get("ready") and bays.is_alive(b) and bays.healthy(b, timeout_s=5) else "bad")
+EOF
+)
+    if [ "$state" = "ok" ]; then
+      fails=0
+    else
+      fails=$((fails + 1))
+      log "watch: engine not healthy ($fails of 2)"
+      if [ "$fails" -ge 2 ]; then
+        log "watch: the new engine failed twice; restoring the known-good config"
+        rollback
+        exit 1
+      fi
+    fi
+  done
+  log "watch passed: the new engine stayed healthy for ${WATCH_S}s"
+fi
