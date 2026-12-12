@@ -1,0 +1,71 @@
+# Candidate for the quality track: UD-IQ4_XS on the new pin, same store and engine as the IQ3_XXS recipe.
+# To switch: copy this file over recipes/qwen4-35b-a3b.toml, then run tools/engine-swap.sh.
+# The UD files and their prepare outputs are already in the store; .ok markers are pre-written for this pin
+# (the prepare tools are byte-identical across engine pins, so the outputs are the same bytes).
+#
+# Quality (kupper's 4,995-token KL audit): UD-IQ4_XS 90.9% top-1 vs llama.cpp Q8, code KL 2.55x better than
+# IQ3_XXS's 86.9%. Measured on 6328e2f1 at 256k, thinking off, greedy (the board workloads): code edits
+# 970 / 543 tok/s, new code 377, prose 266; 24.0 GB VRAM; MATH-500 470/500 (IQ3_XXS: 466).
+# Trade-off vs IQ3_XXS: with every expert in VRAM this quant fills the card at 256k, so 512k spills experts
+# off the GPU (about half the speed) — IQ3_XXS keeps 512k whole. IQ3_XXS was ~10% faster on copy-heavy edits.
+name = "qwen4-35b-a3b"
+store = "qwen4-35b-a3b"
+engine = "strata"
+commit = "ead3842d1a8f8020e54ddaa24da26d77bce071ca"   # same pin as the IQ3_XXS recipe
+min_vram_mib = 23000
+# the fork's recommended sm_86 settings for this model
+env = { STRATA_NO_ARENA_THP = "1", STRATA_GDN_SPLIT = "16", STRATA_MOE_SH9 = "0" }
+
+[files]
+model  = { hf = "unsloth/Qwen4-35B-A3B-GGUF", rev = "85a51187d937d87d799be9a10fa30732ee31432c", path = "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", sha256 = "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c" }
+engram = { hf = "unsloth/Qwen4-35B-A3B-GGUF", rev = "85a51187d937d87d799be9a10fa30732ee31432c", path = "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" }
+# the DFlash2 drafter, packed for Strata (q4_0, 4-way selector)
+dflash2 = { hf = "alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF", rev = "f84c8d506fbfb2dc95ce16202238af8eb8017c5e", path = "dflash2-q4_0-sel4.pack", sha256 = "5998c27230a728413d0011a3f9522ea9f856b1ccd8d7f078c4a3335b62ff008b" }
+mmproj = { hf = "unsloth/Qwen4-35B-A3B-GGUF", rev = "85a51187d937d87d799be9a10fa30732ee31432c", path = "mmproj-F16.gguf", sha256 = "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6" }
+
+# Strata reads its own formats. Everything below is already prepared in the store.
+[[prepare]]   # the 40-layer trunk, without the in-file MTP layer
+out = "strata/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf"
+cmd = ["{python}", "-I", "{src}/terminal/tools/qwen4_split_gguf.py", "--gguf", "{file:model}", "--out", "{out}"]
+
+[[prepare]]   # the dense weights; --compat-bf16 rounds the small Q8_0 tensors the packer can't take as they are
+out = "strata/pack-trunk40"
+cmd = ["{python}", "-I", "{src}/terminal/tools/iq_pack.py", "--gguf", "{dir}/strata/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf",
+       "--out", "{out}", "--compat-bf16"]
+
+[[prepare]]   # the order experts fill the VRAM cache (same command and output as the IQ3_XXS recipe)
+out = "strata/expert-profile-40x256.bin"
+cmd = ["{python}", "-I", "{hangar}/tools/strata_expert_profile.py", "--strata", "{src}", "--layers", "40",
+       "--experts", "256", "--out", "{out}"]
+
+[serve]
+flags = ["--pack", "{dir}/strata/pack-trunk40", "--native", "{dir}/strata/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf",
+         "--ple-gguf", "{file:engram}", "--ple-io", "ram", "--kv", "int8", "--vram-reserve-mib", "128",
+         "--expert-profile", "{dir}/strata/expert-profile-40x256.bin",
+         # DFlash2 drafts up to 8 tokens a round; prompt-lookup and suffix drafts take windows of up to 64 when the
+         # answer repeats the prompt (code edits), with Strata's 40.5K English + code draft vocabulary
+         "--draft", "dflash2", "--draft-model", "{file:dflash2}", "--draft-tap", "block-input", "--draft-conf", "0.35",
+         "--mtp-draft-vocab", "{src}/terminal/data/draft_vocab.bin", "--spec", "8", "--draft-cap", "64",
+         "--lookup-max-t", "64", "--lookup-sizes", "16,32,48,64",
+         "--prefill", "512", "--vision",
+         # Conversations parked in system RAM between turns; the rest to disk, in the store.
+         "--conversation-cache-mib", "24576", "--conversation-cache-slots", "16",
+         "--conversation-cache-min-tokens", "1024",
+         # A fresh folder for this quant and pin: the IQ3_XXS caches are not read (different fingerprint), so long
+         # chats are read again once after the switch.
+         "--conversation-spill-dir", "{dir}/strata/conversations-iq4xs-ead3842d1a8f", "--conversation-spill-mib", "65536",
+         "--conversation-spill-persist"]
+default_profile = "256k"
+
+[serve.config]
+tokenizer = "{dir}/strata/pack-trunk40/tokenizer"
+# Thinking is wrapped up after this many tokens and the model answers; a client's budget overrides it.
+reasoning_budget_tokens = 16384
+vision = { exe = "{src}/build-vision/bin/strata-vision", mmproj = "{file:mmproj}", model = "{file:model}", gpu = false }
+
+[profiles.256k]
+ctx = 262144
+flags = ["--expert-cache", "10240"]          # all 40 x 256 experts in VRAM (24.0 GB measured)
+[profiles.512k]
+ctx = 524288
+flags = ["--expert-cache", "auto"]           # experts spill off the GPU: about half the speed (IQ3_XXS keeps 512k whole)
