@@ -3,6 +3,8 @@
   python tools/bench_h2h.py [BASE_URL]     # default http://127.0.0.1:18081
   REPS=5 python tools/bench_h2h.py
 
+Set BENCH_MODEL / BENCH_OUT to bench another server with the same protocol (e.g. the Silex trial).
+
 The four workloads of ~/llm-bench/h2h.py (new code, doc edit, code copy, prose), so results stay comparable with
 the old runs: greedy (temperature 0), thinking off, 384 new tokens, a cold prompt every time (a random request id
 at the very start of the message defeats prefix caching). `top_k` is left out on purpose: this engine's API may not
@@ -20,10 +22,10 @@ import uuid
 import requests
 
 BASE = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:18081").rstrip("/")
-MODEL = "qwen4-35b-a3b"
+MODEL = os.environ.get("BENCH_MODEL", "qwen4-35b-a3b")
 GEN, REPS = 384, int(os.environ.get("REPS", 3))
 BENCH = pathlib.Path.home() / "llm-bench"
-OUT = BENCH / "h2h_qwen4_results.jsonl"
+OUT = BENCH / os.environ.get("BENCH_OUT", "h2h_qwen4_results.jsonl")
 
 DOC = (BENCH / "maya-inkling-mini/README.md").read_text()
 DOC = DOC[DOC.find("## Why it's faster")][:2300]
