@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `qwen4-35b-a3b`: Strata main `ead3842d1a8f` — the GDN qkv LoRA-stride fix (a prefill stride bug that could
+  silently skew outputs), sm86 kernel gating by SM count, fused IQ4_XS down prefill, DFlash2 tap fixes; the
+  think-fence fix is rebased onto the new pin (frontend.py is unchanged upstream, so the same patch applies).
+  Same-protocol A/B on the RTX 3090 (IQ3_XXS, 512k, greedy, thinking off, 3 reps per workload): code edits
+  +2-4%, new code and prose within noise (-4-8%, the old pin's own spread was that wide) — speed-neutral, kept
+  for the correctness fix.
+- `tools/`: engine-swap.sh cycles a bay with automatic rollback (ROLLBACK_REF required; optional post-swap
+  health watch); ab_bench.sh and bench_h2h.py ran the A/B; bench_concurrent.py measures aggregate tok/s under
+  parallel requests; variants/qwen4-35b-a3b-iq4xs.toml is the prepared UD-IQ4_XS option (256k, every expert in
+  VRAM, markers pre-written) — not the default; the 512k IQ3_XXS profile stays.
 - `qwen4-35b-a3b`: fixes empty answers with thinking on. When the model ended its thinking right after a code block, the
   whole answer stayed in the reasoning (4 of 40 short coding requests, now 0 of 40). Upstream's fix, applied as a patch: run
   `hangar setup qwen4-35b-a3b`, then `hangar down qwen4-35b-a3b`; the next request starts it fixed.
