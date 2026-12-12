@@ -78,8 +78,8 @@ log "bench running"
 
 BENCH_MODEL=silex-nvfp4-1gpu BENCH_OUT=h2h_silex_results.jsonl REPS=3 \
   "$PY" "$REPO/tools/bench_h2h.py" "$SILEX_URL" 2>&1 | tee ~/llm-bench/ab_silex.log
-B=8 "$PY" "$REPO/tools/bench_concurrent.py" "$SILEX_URL" 2>&1 | tee -a ~/llm-bench/ab_silex.log
-B=16 "$PY" "$REPO/tools/bench_concurrent.py" "$SILEX_URL" 2>&1 | tee -a ~/llm-bench/ab_silex.log
+B=8 BENCH_MODEL=silex-nvfp4-1gpu "$PY" "$REPO/tools/bench_concurrent.py" "$SILEX_URL" 2>&1 | tee -a ~/llm-bench/ab_silex.log
+B=16 BENCH_MODEL=silex-nvfp4-1gpu "$PY" "$REPO/tools/bench_concurrent.py" "$SILEX_URL" 2>&1 | tee -a ~/llm-bench/ab_silex.log
 
 log "stopping silex, restoring strata"
 kill "$SPID" 2>/dev/null
