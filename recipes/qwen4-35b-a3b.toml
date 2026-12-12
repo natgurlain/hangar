@@ -11,7 +11,7 @@
 name = "qwen4-35b-a3b"
 store = "qwen4-35b-a3b"
 engine = "strata"
-commit = "6328e2f1e9a0a959a34080ea510818c6107efbd3"   # alesha-pro/Strata main
+commit = "ead3842d1a8f8020e54ddaa24da26d77bce071ca"   # alesha-pro/Strata main
 min_vram_mib = 23000
 # the fork's recommended sm_86 settings for this model
 env = { STRATA_NO_ARENA_THP = "1", STRATA_GDN_SPLIT = "16", STRATA_MOE_SH9 = "0" }

@@ -1,0 +1,88 @@
+diff --git a/terminal/serve/frontend.py b/terminal/serve/frontend.py
+index f2d67c677..244a3d01d 100644
+--- a/terminal/serve/frontend.py
++++ b/terminal/serve/frontend.py
+@@ -2186,10 +2186,22 @@ class OutputParser:
+         head = self.line + self.buf[:i]
+         before = self.buf[i - 1] if i else self.line[-1:]
+         after = self.buf[i + len(THINK_END):]
++        if before == "`" and len(head) - len(head.rstrip("`")) >= 3:
++            # EMPTY-0229: three backticks or more right before the tag are a code fence the model closed (a draft block in the thinking, then
++            # `</think>` glued to its fence, then the answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not
++            # an inline quote of the tag.  Quoting the tag in inline code is one backtick; the old pair rule made the answer reasoning and the reply empty.
++            return False
+         if before not in ('"', "'", "`"):
+             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
+             # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
+-            if (head.rstrip().endswith("`") or not head.strip()) and (self.ticks + head.count("`")) % 2 == 1:
++            # EMPTY-0229: the parity is taken from the tracked state, as `_in_code` does, not from the backticks of `head`: a delta that holds a closing
++            # fence, the tag on the next line and the answer (several tokens at once, MTP drafts) counted that fence's three backticks as an open span
++            # when the fence's own opener had gone out in an earlier delta, and the thinking never ended (the same text in one piece, or token by token, ended it).
++            snap = self._snap()
++            self._track(self.buf[:i])
++            line_now, ticks_now = self.line, self.ticks
++            self._restore(snap)
++            if (line_now.rstrip().endswith("`") or not line_now.strip()) and (ticks_now + line_now.count("`")) % 2 == 1:
+                 if not after.strip():
+                     return None
+                 return after.lstrip().startswith("`")
+diff --git a/terminal/serve/test_parser_think_end_quotes.py b/terminal/serve/test_parser_think_end_quotes.py
+index 5aa161bf0..7c2f71999 100644
+--- a/terminal/serve/test_parser_think_end_quotes.py
++++ b/terminal/serve/test_parser_think_end_quotes.py
+@@ -47,6 +47,55 @@ class ThinkEndQuotes(unittest.TestCase):
+         self.check("used `x`\n" + END + "\n\n`code` block", "used `x`\n", "`code` block")
+         self.check("plan\n" + END + "\n\n`code` block", "plan\n", "`code` block")
+ 
++    def test_a_closed_code_fence_glued_to_the_tag_ends_the_thinking_empty0229(self):
++        """GSQ-RCO-IQ3_XXS writes a draft code block in the thinking and ends it with the fence and the tag in one piece; the answer follows at once.  The pair rule
++        took the tag for a quote between two backtick runs: the whole turn stayed reasoning and the reply was empty (16 of 60)."""
++        fence = "`" * 3
++        draft = fence + "python\ndef f(n):\n    return n > 1\n" + fence
++        answer = fence + "python\ndef f(n):\n    return n > 1\n" + fence
++        self.check(draft + END + answer, draft, answer)
++        self.check("Simple.\n" + draft + END + "\n\n" + answer, "Simple.\n" + draft, answer)
++        self.check(draft + END + "x", draft, "x")
++        self.check("code: " + fence + END + "ok", "code: " + fence, "ok")
++
++    def test_a_fence_glued_tag_at_the_end_of_the_turn_is_still_the_end(self):
++        fence = "`" * 3
++        self.check(fence + "python\nx\n" + fence + END, fence + "python\nx\n" + fence, "")
++
++    def check_every_split(self, text, reasoning, content):
++        """The text fed in two pieces cut at every position (the tag and the fence cut in the middle included), and one character at a time."""
++        want = {"reasoning": reasoning, "content": content}
++        for k in range(len(text) + 1):
++            p = OutputParser(thinking=True)
++            ev = p.feed(text[:k]) + p.feed(text[k:]) + p.finish()
++            got = {kind: "".join(e.text for e in ev if e.kind == kind) for kind in ("reasoning", "content")}
++            self.assertEqual(got, want, (text, k))
++
++    def test_the_fence_forms_at_every_split_empty0229(self):
++        f3, f4 = "`" * 3, "`" * 4
++        body = "python\ndef f(n):\n    return n > 1\n"
++        for text, reasoning, content in (
++                (f3 + body + f3 + END + f3 + body + f3, f3 + body + f3, f3 + body + f3),                 # the form of the 16 empty turns
++                (f3 + body + f3 + END + "\n\n" + f3 + body + f3, f3 + body + f3, f3 + body + f3),
++                (f3 + body + f3 + "\n" + END + "\n" + f3 + body + f3, f3 + body + f3 + "\n", f3 + body + f3),     # on its own line: always ended it
++                (f3 + body + f4 + END + "ok", f3 + body + f4, "ok"),                                       # four backticks
++                ("x " + f3 + END + "ok", "x " + f3, "ok")):
++            with self.subTest(text=text[:30]):
++                self.check_every_split(text, reasoning, content)
++                self.check(text, reasoning, content)
++
++    def test_a_prose_quote_of_the_tag_stays_reasoning_empty0229(self):
++        quote = "the closing tag `" + END + "` ends the thinking"
++        for tail in ("", " and I keep going.\n"):
++            text = quote + tail + END + "\n\nanswer"
++            with self.subTest(tail=tail):
++                self.check_every_split(text, quote + tail, "answer")
++                self.check(text, quote + tail, "answer")
++
++    def test_one_backtick_before_the_tag_is_still_a_quote(self):
++        text = "plan call `" + END + "x` and on\n" + END + "\n\nanswer"
++        self.check(text, "plan call `" + END + "x` and on\n", "answer")
++
+     def test_no_quote_at_all(self):
+         self.check("plan" + END + "answer", "plan", "answer")
+         self.check("Simple.\n" + END + "\n\n2", "Simple.\n", "2")

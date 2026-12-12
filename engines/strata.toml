@@ -26,6 +26,8 @@ serial = true
 # Upstream's fix (Niko1221/Strata a16119da, in 0.2.29), not in the fork yet: a code fence glued to </think> left the whole
 # answer in the reasoning, so the reply was empty. GSQ-RCO IQ3_XXS writes that often.
 6328e2f1e9a0a959a34080ea510818c6107efbd3 = ["patches/strata-think-fence.patch"]
+# The same fix rebased onto the new pin: frontend.py is unchanged upstream through ead3842d1a8f, so the patch applies as-is.
+ead3842d1a8f8020e54ddaa24da26d77bce071ca = ["patches/strata-think-fence-ead3842d1a8f.patch"]
 
 # server.py reads the engine's command line from this JSON file. "{args}" is the recipe's and profile's flags.
 [config]
