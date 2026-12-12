@@ -64,7 +64,17 @@ if [ "$healthy" -ne 1 ]; then
   restore_strata
   exit 1
 fi
-log "silex healthy — benching"
+log "silex healthy — warming up (2 throwaway requests; rep0 of a cold engine skews low)"
+for _ in 1 2; do
+  BENCH_MODEL=silex-nvfp4-1gpu "$PY" - <<'PYWARM' >/dev/null 2>&1 || true
+import os, requests
+requests.post("http://127.0.0.1:7131/v1/chat/completions",
+              json={"model": os.environ["BENCH_MODEL"], "stream": False,
+                    "messages": [{"role": "user", "content": "Reply with exactly: ok"}],
+                    "max_tokens": 8, "temperature": 0.0}, timeout=300)
+PYWARM
+done
+log "bench running"
 
 BENCH_MODEL=silex-nvfp4-1gpu BENCH_OUT=h2h_silex_results.jsonl REPS=3 \
   "$PY" "$REPO/tools/bench_h2h.py" "$SILEX_URL" 2>&1 | tee ~/llm-bench/ab_silex.log
