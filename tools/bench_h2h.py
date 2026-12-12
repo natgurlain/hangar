@@ -28,9 +28,9 @@ BENCH = pathlib.Path.home() / "llm-bench"
 OUT = BENCH / os.environ.get("BENCH_OUT", "h2h_qwen4_results.jsonl")
 
 DOC = (BENCH / "maya-inkling-mini/README.md").read_text()
-DOC = DOC[DOC.find("## Why it's faster")][:2300]
+DOC = DOC[DOC.find("## Why it's faster"):][:2300]
 CODE = (pathlib.Path(requests.__file__).parent / "sessions.py").read_text()
-CODE = CODE[CODE.find("def merge_setting")][:1900]
+CODE = CODE[CODE.find("def merge_setting"):][:1900]
 
 PROMPTS = {
     "new_code": "Write a Python command-line tool that watches a directory and prints a line for every file that is "
