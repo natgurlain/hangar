@@ -13,6 +13,7 @@ store = "qwen4-35b-a3b"
 engine = "strata"
 commit = "ead3842d1a8f8020e54ddaa24da26d77bce071ca"   # alesha-pro/Strata main
 min_vram_mib = 23000
+prefer_when_up = "qwen4-35b-a3b-colab"
 # the fork's recommended sm_86 settings for this model
 env = { STRATA_NO_ARENA_THP = "1", STRATA_GDN_SPLIT = "16", STRATA_MOE_SH9 = "0" }
 

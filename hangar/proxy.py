@@ -20,7 +20,7 @@ import time
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import bays, config, obs
+from . import bays, config, obs, quota
 
 CLIENT_AUTH = {"authorization", "x-api-key"}
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization",
@@ -194,6 +194,21 @@ def _wants_stream(body):
         return False
 
 
+
+def _resolve_target(name, obj, body):
+    """If recipe name declares prefer_when_up and that bay is up and not stopping, route there."""
+    if name not in config.recipe_names():
+        return name, body
+    target = config.recipe(name).prefer_when_up
+    if not target or target == name or target not in config.recipe_names():
+        return name, body
+    with _inflight_lock:
+        if target in _stopping:
+            return name, body
+    if not _usable(bays.bay(target)):
+        return name, body
+    return target, json.dumps({**obj, "model": target}).encode()
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "hangar/0.1"
@@ -292,7 +307,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path in ("/hangar/up", "/hangar/down", "/hangar/hold", "/hangar/release"):
             return self._control(path, name, obj)
-        self._forward(name, body)
+        target, fwd_body = _resolve_target(name, obj, body)
+        self._forward(target, fwd_body)
 
     def _control(self, path, name, obj):
         if name not in config.recipe_names():
@@ -327,6 +343,8 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     with _inflight_lock:
                         _starting.pop(name, None)
+                    if r.gpus == 0:
+                        quota.refresh_async(force=True)
 
             threading.Thread(target=run_up, daemon=True).start()
             return self._json(202, {"model": name, "state": "starting", "profile": prof.name})
@@ -344,6 +362,7 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     with _inflight_lock:
                         _stopping.discard(name)
+                    quota.refresh_async(force=True)
 
             threading.Thread(target=run_down, daemon=True).start()
             return self._json(202, {"model": name, "state": "stopping"})
@@ -549,10 +568,17 @@ def status():
             "idle_timeout_s": r.idle_timeout_s,
             "max_uptime_s": r.max_uptime_s,
             "auto_start": r.auto_start,
+            "prefer_when_up": r.prefer_when_up or None,
+            "routed_to": (r.prefer_when_up if (r.prefer_when_up and r.prefer_when_up in up and r.prefer_when_up not in stopping) else None),
             "error": errors.get(n),
         }
-    return {"up": up, "inflight": inflight, "queues": queues, "draining": _draining.is_set(),
-            "uptime_s": round(now - obs.STARTED), "held": sorted(held), "models": models}
+    out = {"up": up, "inflight": inflight, "queues": queues, "draining": _draining.is_set(),
+           "uptime_s": round(now - obs.STARTED), "held": sorted(held), "models": models}
+    if any(m["location"] == "remote" for m in models.values()):
+        cq = quota.snapshot()
+        if cq is not None:
+            out["colab_quota"] = cq
+    return out
 
 
 def watchdog_round(fails, log=print):

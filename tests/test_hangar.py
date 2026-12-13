@@ -962,3 +962,58 @@ class TestRemoteAndIdle(Env):
             self.assertIn("18123", cmd)
 
 
+
+    def test_prefer_when_up_routes_to_remote_and_falls_back(self):
+        self.recipe("local")
+        lp = config.RECIPES / "local.toml"
+        lp.write_text(lp.read_text().replace('min_vram_mib = 20000\n', 'min_vram_mib = 20000\nprefer_when_up = "cloud"\n', 1))
+        self._remote_recipe("cloud", extra="auto_start = false\n")
+        bays.up("local")
+        obj = {"model": "local", "messages": [{"role": "user", "content": "hi"}]}
+        body = json.dumps(obj).encode()
+
+        # While cloud is parked, requests stay on local.
+        target, fwd = proxy._resolve_target("local", obj, body)
+        self.assertEqual(target, "local")
+        self.assertEqual(json.loads(fwd)["model"], "local")
+
+        # Once cloud is up, requests route to cloud with rewritten model name.
+        bays.up("cloud")
+        target, fwd = proxy._resolve_target("local", obj, body)
+        self.assertEqual(target, "cloud")
+        self.assertEqual(json.loads(fwd)["model"], "cloud")
+
+        # While cloud is stopping, traffic immediately falls back to local.
+        with proxy._inflight_lock:
+            proxy._stopping.add("cloud")
+        try:
+            target, fwd = proxy._resolve_target("local", obj, body)
+            self.assertEqual(target, "local")
+            self.assertEqual(json.loads(fwd)["model"], "local")
+        finally:
+            with proxy._inflight_lock:
+                proxy._stopping.discard("cloud")
+
+        bays.down("cloud")
+        target, fwd = proxy._resolve_target("local", obj, body)
+        self.assertEqual(target, "local")
+        bays.down("local")
+
+    def test_colab_quota_parser_and_ledger(self):
+        from hangar import quota
+        sample = "Current balance: 2500.00 compute units\nUsage rate: 10.05/hr\nActive assignments: 1\n"
+        self.assertEqual(quota.parse_usage(sample), (2500.0, 10.05, 1))
+        first = quota._update_ledger(2500.0, 10.05, 1, now=1_700_000_000)
+        self.assertEqual(first["balance_cu"], 2500.0)
+        self.assertEqual(first["used_today_cu"], 0.0)
+        self.assertEqual(first["used_session_cu"], 0.0)
+        self.assertEqual(first["est_hours_left"], 248.8)
+
+        second = quota._update_ledger(2495.5, 10.05, 1, now=1_700_001_800)
+        self.assertEqual(second["used_today_cu"], 4.5)
+        self.assertEqual(second["used_session_cu"], 4.5)
+
+        after_stop = quota._update_ledger(2495.0, 0.0, 0, now=1_700_002_000)
+        self.assertEqual(after_stop["used_today_cu"], 5.0)
+        self.assertEqual(after_stop["used_session_cu"], 0.0)
+        self.assertIsNone(after_stop["est_hours_left"])

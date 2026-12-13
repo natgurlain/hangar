@@ -103,6 +103,7 @@ class Recipe:
     idle_timeout_s: int = 0  # watchdog stops the bay after this many idle seconds (0 = disabled)
     max_uptime_s: int = 0    # watchdog stops the bay after this many total seconds (0 = disabled)
     auto_start: bool = True  # false: POST to a parked model returns 503 instead of starting it
+    prefer_when_up: str = "" # if this other recipe is up and ready, route inference requests to it instead
     start_timeout_s: int = 900
 
     def model_dir(self):
@@ -190,11 +191,15 @@ def recipe(name):
     start_timeout_s = int(d.get("start_timeout_s", 900))
     if gpus < 0 or idle_timeout_s < 0 or max_uptime_s < 0 or start_timeout_s <= 0:
         raise ConfigError(f"{name}: invalid gpus/timeout settings")
+    prefer_when_up = str(d.get("prefer_when_up", "")).strip()
+    if prefer_when_up and (not NAME_RX.match(prefer_when_up) or prefer_when_up == name):
+        raise ConfigError(f"{name}: bad prefer_when_up {prefer_when_up!r}")
     r = Recipe(name=name, engine=d["engine"], commit=d["commit"], files=files, flags=serve.get("flags", []),
                profiles=profiles, default_profile=default, env=env, gpus=gpus,
                min_vram_mib=int(d.get("min_vram_mib", 0)), fit=d.get("fit", {}), store=store, prepare=prepare,
                engine_config=serve.get("config", {}), idle_timeout_s=idle_timeout_s, max_uptime_s=max_uptime_s,
-               auto_start=bool(d.get("auto_start", True)), start_timeout_s=start_timeout_s)
+               auto_start=bool(d.get("auto_start", True)), start_timeout_s=start_timeout_s,
+               prefer_when_up=prefer_when_up)
     r.profile()  # default must exist
     return r
 
