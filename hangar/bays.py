@@ -154,7 +154,7 @@ def pick_gpus(recipe, free=()):
 def argv(recipe, profile, eng, port):
     values = config.values(recipe, eng, ctx=profile.ctx, port=port)
     if eng.command:
-        base = list(eng.command)
+        base = config.expand(eng.command, values)
     else:
         base = [str(eng.src(recipe.commit) / eng.binary)]
     flags = config.expand(recipe.flags + profile.flags, values)
