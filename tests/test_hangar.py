@@ -1017,3 +1017,15 @@ class TestRemoteAndIdle(Env):
         self.assertEqual(after_stop["used_today_cu"], 5.0)
         self.assertEqual(after_stop["used_session_cu"], 0.0)
         self.assertIsNone(after_stop["est_hours_left"])
+
+    def test_watchdog_reaps_stuck_starting_bay(self):
+        self._remote_recipe("stuck", extra="auto_start = false\nstart_timeout_s = 10\n")
+        bays.up("stuck")
+        st = bays.bay("stuck")
+        st["ready"] = False
+        st["started"] = time.time() - 30
+        bays._save(st)
+
+        proxy.watchdog_round({}, log=lambda *_: None)
+        self.assertIsNone(bays.bay("stuck"))
+        self.assertIn("did not become ready within 10s", proxy._start_errors.get("stuck", ""))

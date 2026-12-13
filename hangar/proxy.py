@@ -595,6 +595,19 @@ def watchdog_round(fails, log=print):
             fails.pop(n, None)
             continue
         if not b.get("ready"):
+            try:
+                r = config.recipe(n)
+            except config.ConfigError:
+                r = None
+            elapsed = time.time() - b.get("started", 0)
+            if r and r.start_timeout_s > 0 and elapsed >= r.start_timeout_s:
+                log(f"{time.strftime('%T')} watchdog: {n} stuck starting for {elapsed:.0f}s (>= {r.start_timeout_s}s); stopping it")
+                obs.event("watchdog_start_timeout")
+                with _inflight_lock:
+                    _start_errors[n] = f"{n} did not become ready within {r.start_timeout_s}s"
+                    _starting.pop(n, None)
+                bays.down(n)
+                fails.pop(n, None)
             continue
         try:
             r = config.recipe(n)
