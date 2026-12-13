@@ -951,7 +951,7 @@ class TestRemoteAndIdle(Env):
         config.RECIPES = ROOT / "recipes"
         config.ENGINES = ROOT / "engines"
         eng = config.engines()["colab-g4"]
-        for name in ("qwen4-35b-a3b-colab", "glm-5.3-flash-colab"):
+        for name in ("qwen4-35b-a3b-colab",):
             r = config.recipe(name)
             self.assertEqual(r.gpus, 0)
             self.assertFalse(r.auto_start)

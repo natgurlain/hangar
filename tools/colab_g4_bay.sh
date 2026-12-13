@@ -3,9 +3,7 @@
 #
 # Runs in the foreground as a Hangar bay process:
 #   1. Allocates (or reuses) a Colab G4 session via `google-colab-cli`.
-#   2. Provisions & starts the inference server on remote 127.0.0.1:8090:
-#        - --mode vllm-qwen4 : vLLM serving Qwen4-35B-A3B (FP8 / NVFP4) at 512K+ for parallel agents
-#        - --mode maya-glm53 : Project Maya (sm_120) serving GLM-5.3-Flash-Uncensored EXL3 + DFlash2
+#   2. Provisions & starts vLLM serving Qwen4-35B-A3B (FP8 / NVFP4) on remote 127.0.0.1:8090.
 #   3. Starts a remote dead-man's switch watchdog inside the Colab VM (stops the VM if silent for
 #      --remote-idle-min minutes, even if the local host reboots or loses connectivity).
 #   4. Holds a self-healing SSH port-forward: 127.0.0.1:<port> -> Colab:8090.
@@ -17,9 +15,8 @@ NAME=""
 PORT=""
 CTX="131072"
 RUN_DIR=""
-MODE=""
+MODE="vllm-qwen4"
 SESSION=""
-TIER="3.05"
 HF_REPO=""
 KV_DTYPE="nvfp4"
 INDEXER_KV_DTYPE="fp8"
@@ -37,7 +34,6 @@ while [ $# -gt 0 ]; do
     --run-dir)          RUN_DIR="$2"; shift 2 ;;
     --mode)             MODE="$2"; shift 2 ;;
     --session|-s)       SESSION="$2"; shift 2 ;;
-    --tier)             TIER="$2"; shift 2 ;;
     --hf-repo)          HF_REPO="$2"; shift 2 ;;
     --kv-dtype)         KV_DTYPE="$2"; shift 2 ;;
     --indexer-kv-dtype) INDEXER_KV_DTYPE="$2"; shift 2 ;;
@@ -51,7 +47,6 @@ done
 
 [ -n "$NAME" ] || { echo "[colab-g4] Missing --name" >&2; exit 2; }
 [ -n "$PORT" ] || { echo "[colab-g4] Missing --port" >&2; exit 2; }
-[ -n "$MODE" ] || { echo "[colab-g4] Missing --mode (vllm-qwen4 | maya-glm53)" >&2; exit 2; }
 [ -n "$SESSION" ] || SESSION="$NAME"
 
 COLAB_BIN="${COLAB_BIN:-$HOME/.local/bin/colab}"
@@ -169,206 +164,6 @@ run_colab usage || true
 
 REMOTE_SCRIPT_FILE="$(mktemp)"
 
-# Common remote dead-man's switch snippet appended inside remote provisioning scripts:
-# Monitors /content/server.log mtime; if silent for REMOTE_IDLE_MIN minutes (e.g. local host
-# died/rebooted and even Hangar's 30s health checks stopped arriving), terminates the server
-# and exits the Colab runtime so it cannot burn CU overnight.
-write_remote_maya_script() {
-  local hf_repo model_dir spec_min_p
-  case "$TIER" in
-    2.51)
-      hf_repo="MikeRoz/GLM-5.3-Flash-Uncensored-2.51bpw-h6-exl3"
-      model_dir="MikeRoz-2.51bpw-uncensored"
-      spec_min_p="0.95"
-      ;;
-    3.05)
-      hf_repo="MikeRoz/GLM-5.3-Flash-Uncensored-3.05bpw-h6-exl3"
-      model_dir="MikeRoz-3.05bpw-uncensored"
-      spec_min_p="0.90"
-      ;;
-    4.05)
-      hf_repo="MikeRoz/GLM-5.3-Flash-Uncensored-4.05bpw-h6-exl3"
-      model_dir="MikeRoz-4.05bpw-uncensored"
-      spec_min_p="0.95"
-      ;;
-    *)
-      echo "[colab-g4] Unsupported maya-glm53 tier '$TIER' (use 2.51, 3.05, or 4.05)" >&2
-      exit 2
-      ;;
-  esac
-  REMOTE_ARGS=("$hf_repo" "$model_dir" "$CTX" "$spec_min_p" "$NAME" "$REMOTE_PORT" "$REMOTE_IDLE_MIN")
-
-  cat > "$REMOTE_SCRIPT_FILE" <<'REMOTE_EOF'
-set -euo pipefail
-HF_REPO="$1"
-MODEL_DIR="$2"
-CTX="$3"
-SPEC_MIN_P="$4"
-MODEL_NAME="$5"
-REMOTE_PORT="$6"
-REMOTE_IDLE_MIN="$7"
-
-export PATH="/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
-
-echo "[remote] [1/6] Checking tools & Python dependencies..."
-if ! command -v ninja >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
-  apt-get -qq update
-  apt-get -qq install -y aria2 ninja-build cmake build-essential
-fi
-if ! python3 -c "import huggingface_hub, jinja2, regex, yaml, tqdm, requests, PIL, psutil, jsonschema" 2>/dev/null; then
-  pip -q install -U huggingface_hub jinja2 regex pyyaml tqdm requests pillow psutil "jsonschema>=4.18,<5"
-fi
-
-echo "[remote] [2/6] Building Project Maya (CUDA sm_120)..."
-cd /content
-if [ ! -f /content/project-maya/CMakeLists.txt ]; then
-  rm -rf /content/project-maya
-  git clone --depth 1 https://github.com/mw00/project-maya.git /content/project-maya
-fi
-cd /content/project-maya
-if [ ! -x /content/project-maya/build/maya ]; then
-  python3 -c 'import setup as S; S.get_llama_cpp()'
-  cmake -G Ninja -S . -B build \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DSTRATA_ENABLE_CUDA=ON \
-    -DCMAKE_CUDA_ARCHITECTURES=120 \
-    -DSTRATA_NATIVE_EXPERTS=ON \
-    -DSTRATA_BUILD_TESTS=OFF \
-    -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
-    -DCUDAToolkit_ROOT=/usr/local/cuda \
-    -DSTRATA_GGML_DIR=/content/project-maya/third_party/llama.cpp
-  cmake --build build --target maya -j 24
-fi
-
-echo "[remote] [3/6] Downloading DFlash2 drafter & ${HF_REPO}..."
-mkdir -p /content/models/dflash2 "/content/models/${MODEL_DIR}"
-if [ ! -f /content/models/dflash2/GLM-5.3-Flash-DFlash2-Q4_K_M.gguf ]; then
-  tmp="/content/models/dflash2/GLM-5.3-Flash-DFlash2-Q4_K_M.gguf.tmp"
-  rm -f "$tmp"
-  curl -fSL -o "$tmp" \
-    "https://huggingface.co/Anbeeld/GLM-5.3-Flash-DFlash2-GGUF/resolve/f3569acb7f9cee95e66d24442d75536eb00ab842/GLM-5.3-Flash-DFlash2-Q4_K_M.gguf"
-  mv -f "$tmp" /content/models/dflash2/GLM-5.3-Flash-DFlash2-Q4_K_M.gguf
-fi
-if [ ! -f "/content/models/${MODEL_DIR}/pack/.packed_ok" ]; then
-  for d in /content/models/MikeRoz-*; do
-    [ -d "$d" ] && [ "$(basename "$d")" != "$MODEL_DIR" ] && rm -rf "$d"
-  done
-  HF_HUB_DISABLE_PROGRESS_BARS=1 HF_XET_HIGH_PERFORMANCE=1 python3 - "$HF_REPO" "/content/models/${MODEL_DIR}" <<'PY'
-import sys
-from huggingface_hub import snapshot_download
-snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], max_workers=8)
-PY
-fi
-
-echo "[remote] [4/6] Packing EXL3 weights (zero-copy)..."
-if [ ! -f "/content/models/${MODEL_DIR}/pack/.packed_ok" ]; then
-  rm -rf "/content/models/${MODEL_DIR}/pack"
-  python3 /content/project-maya/tools/exl3_pack.py --model "/content/models/${MODEL_DIR}"
-  touch "/content/models/${MODEL_DIR}/pack/.packed_ok"
-fi
-
-echo "[remote] [5/6] Writing Maya server config..."
-python3 - "$MODEL_DIR" "$CTX" "$SPEC_MIN_P" "$MODEL_NAME" "$REMOTE_PORT" <<'PY'
-import json, sys
-model_dir, ctx, spec_p, model_name, port = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], int(sys.argv[5])
-pack = f"/content/models/{model_dir}/pack"
-args = [
-    "--glm-pack", pack,
-    "--max-context", str(ctx),
-    "--vram-reserve-mib", "200",
-    "--glm-ram-resident",
-    "--dflash", "/content/models/dflash2/GLM-5.3-Flash-DFlash2-Q4_K_M.gguf",
-    "--spec-min-p", spec_p,
-]
-if ctx <= 131072:
-    args += ["--kv", "k8v4"]
-else:
-    args += ["--kv", "int8", "--kv-resident", "20480"]
-cfg = {
-    "exe": "/content/project-maya/build/maya",
-    "pack": pack,
-    "tokenizer": f"{pack}/tokenizer",
-    "model": model_name,
-    "model_name": model_name,
-    "host": "127.0.0.1",
-    "port": port,
-    "max_context": ctx,
-    "args": args,
-    "env": {
-        "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
-        "CUDA_VISIBLE_DEVICES": "0",
-        "MAYA_GLM_PCIE_SHARE": "0.00",
-        "MAYA_GLM_CPU_LANE": "18",
-        "MAYA_GLM_NGRAM_DRAFT": "1",
-        "MAYA_GLM_DSA_GRAPHS": "1",
-    },
-}
-with open("/content/maya-glm53.json", "w") as f:
-    json.dump(cfg, f, indent=2)
-PY
-
-echo "[remote] [6/6] Starting Project Maya server on 127.0.0.1:${REMOTE_PORT}..."
-pkill -f "serve/server.py" 2>/dev/null || true
-pkill -f "build/maya" 2>/dev/null || true
-pkill -f "colab-idle-watchdog.sh" 2>/dev/null || true
-sleep 1
-
-nohup python3 /content/project-maya/serve/server.py \
-  --engine maya \
-  --config /content/maya-glm53.json \
-  --host 127.0.0.1 \
-  --port "$REMOTE_PORT" \
-  > /content/server.log 2>&1 < /dev/null &
-srv_pid=$!
-
-ready=0
-for i in $(seq 1 270); do
-  if ! kill -0 "$srv_pid" 2>/dev/null; then
-    echo "[remote] Maya server exited during load. Last 40 lines:" >&2
-    tail -n 40 /content/server.log >&2 || true
-    exit 42
-  fi
-  if curl -sf "http://127.0.0.1:${REMOTE_PORT}/v1/models" >/dev/null 2>&1; then
-    ready=1
-    break
-  fi
-  [ $((i % 15)) -eq 0 ] && echo "[remote] still loading Maya (${i}x2s)..."
-  sleep 2
-done
-if [ "$ready" -ne 1 ]; then
-  echo "[remote] Maya server did not become ready within 540s." >&2
-  tail -n 40 /content/server.log >&2 || true
-  exit 42
-fi
-
-# Start remote dead-man's switch watchdog
-if [ "${REMOTE_IDLE_MIN:-0}" -gt 0 ]; then
-  cat > /content/colab-idle-watchdog.sh <<'WD_EOF'
-#!/usr/bin/env bash
-IDLE_LIMIT_S=$(( ${1:-45} * 60 ))
-LOGFILE="/content/server.log"
-while true; do
-  sleep 60
-  [ -f "$LOGFILE" ] || continue
-  now="$(date +%s)"
-  mtime="$(stat -c %Y "$LOGFILE" 2>/dev/null || echo "$now")"
-  idle=$((now - mtime))
-  if [ "$idle" -ge "$IDLE_LIMIT_S" ]; then
-    echo "[watchdog] No activity for ${idle}s (>= ${IDLE_LIMIT_S}s); shutting down runtime." >> "$LOGFILE"
-    pkill -f "serve/server.py" 2>/dev/null || true
-    pkill -f "build/maya" 2>/dev/null || true
-    kill -TERM 1 2>/dev/null || true
-    exit 0
-  fi
-done
-WD_EOF
-  chmod +x /content/colab-idle-watchdog.sh
-  nohup /content/colab-idle-watchdog.sh "$REMOTE_IDLE_MIN" >/dev/null 2>&1 < /dev/null &
-fi
-echo "[remote] Maya server ready (dead-man watchdog: ${REMOTE_IDLE_MIN}m)."
-REMOTE_EOF
-}
-
 write_remote_vllm_script() {
   [ -n "$HF_REPO" ] || HF_REPO="Qwen/Qwen4-35B-A3B-FP8"
   REMOTE_ARGS=("$HF_REPO" "$CTX" "$NAME" "$REMOTE_PORT" "$KV_DTYPE" "$INDEXER_KV_DTYPE" "$QUANTIZATION" "$GPU_MEM_UTIL" "$REMOTE_IDLE_MIN")
@@ -475,9 +270,8 @@ REMOTE_EOF
 }
 
 case "$MODE" in
-  maya-glm53) write_remote_maya_script ;;
   vllm-qwen4) write_remote_vllm_script ;;
-  *) echo "[colab-g4] Unknown --mode '$MODE' (expected vllm-qwen4 or maya-glm53)" >&2; exit 2 ;;
+  *) echo "[colab-g4] Unknown --mode '$MODE' (expected vllm-qwen4)" >&2; exit 2 ;;
 esac
 
 run_remote_provision() {
