@@ -1,0 +1,9 @@
+# Google Colab G4 (NVIDIA RTX PRO 6000 Blackwell, 96 GB VRAM, 176 GiB RAM) remote bay engine.
+# Provisions a Colab G4 VM via `google-colab-cli`, starts the model server on the VM (:8090),
+# and maintains a self-healing SSH port-forward to 127.0.0.1:{port}.
+# On SIGTERM (`hangar down` or idle watchdog), tears down the tunnel AND runs `colab stop` to end billing.
+name = "colab-g4"
+command = ["bash", "{hangar}/tools/colab_g4_bay.sh"]
+server = ["--name", "{name}", "--port", "{port}", "--ctx", "{ctx}", "--run-dir", "{run}"]
+health = "/v1/models"
+serial = false

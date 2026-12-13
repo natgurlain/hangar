@@ -1,0 +1,32 @@
+# Qwen4-35B-A3B on Google Colab G4 (RTX PRO 6000 Blackwell, 96 GB VRAM, 176 GiB RAM) via vLLM.
+# Designed for high-concurrency multi-agent bursts at 512K context while your local RTX 3090 stays free/warm.
+#
+# Billing & quota safety (~10.05 CU/hr):
+#   - auto_start = false   : start explicitly with `hangar up qwen4-35b-a3b-colab [profile]`
+#   - idle_timeout_s = 1800: Hangar automatically runs `colab stop` after 30 min of zero requests
+#   - max_uptime_s = 21600 : 6-hour hard cap (use `hangar hold qwen4-35b-a3b-colab` to override)
+#   - remote-idle-min = 45 : dead-man's switch inside the Colab VM if the local host reboots or drops offline
+name = "qwen4-35b-a3b-colab"
+engine = "colab-g4"
+commit = "0000000"
+gpus = 0
+auto_start = false
+idle_timeout_s = 1800
+max_uptime_s = 21600
+start_timeout_s = 1500
+
+[serve]
+flags = ["--mode", "vllm-qwen4", "--session", "qwen4-colab", "--remote-idle-min", "45"]
+default_profile = "512k"
+
+[profiles.512k]
+ctx = 524288
+flags = ["--hf-repo", "Qwen/Qwen4-35B-A3B-FP8", "--kv-dtype", "nvfp4", "--indexer-kv-dtype", "fp8"]
+
+[profiles.1m]
+ctx = 1048576
+flags = ["--hf-repo", "Qwen/Qwen4-35B-A3B-FP8", "--kv-dtype", "nvfp4", "--indexer-kv-dtype", "fp8"]
+
+[profiles.nvfp4-512k]
+ctx = 524288
+flags = ["--hf-repo", "Xylolabs/Qwen4-35B-A3B-NVFP4", "--quantization", "modelopt", "--kv-dtype", "nvfp4", "--indexer-kv-dtype", "fp8"]

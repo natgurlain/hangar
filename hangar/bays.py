@@ -143,6 +143,8 @@ def _free_port():
 
 def pick_gpus(recipe, free=()):
     """GPUs for `recipe`, pretending the bays on GPUs in `free` were stopped. None if it can't fit."""
+    if recipe.gpus == 0:
+        return []
     taken = {i for b in bays() for i in b["gpus"]} - set(free)
     cards = [g for g in gpu.gpus() if g.index not in taken and g.total_mib >= recipe.min_vram_mib]
     cards.sort(key=lambda g: (-g.free_mib, g.index))
@@ -188,12 +190,14 @@ def wait_ready(name, timeout_s=900):
     return None
 
 
-def up(name, profile_name=None, gpus=None, wait_s=900, log=print):
+def up(name, profile_name=None, gpus=None, wait_s=None, log=print):
     r = config.recipe(name)
     prof = r.profile(profile_name)
     eng = config.engines().get(r.engine)
     if not eng:
         raise config.ConfigError(f"{name}: unknown engine '{r.engine}'")
+    if wait_s is None:
+        wait_s = r.start_timeout_s
     if (b := bay(name)):
         if b["profile"] == prof.name:
             return b
@@ -208,24 +212,30 @@ def up(name, profile_name=None, gpus=None, wait_s=900, log=print):
     for st in r.prepare:
         if not (r.model_dir() / (st.out + ".ok")).exists():
             raise RuntimeError(f"{st.out} not prepared: hangar setup {name}")
-    gpus = gpus if gpus is not None else pick_gpus(r)
-    if not gpus:
-        raise RuntimeError(f"no free GPU for {name} (needs {r.gpus} card(s) with {r.min_vram_mib} MiB); "
-                           f"running: {', '.join(b['recipe'] for b in bays()) or 'nothing'}")
-    ok, used = gpu.wait_free(gpus, HEADROOM_MIB, timeout_s=int(os.environ.get("HANGAR_FREE_TIMEOUT", 120)))
-    if not ok:
-        raise RuntimeError(f"GPU(s) {gpus} not free: {used} MiB in use (> {HEADROOM_MIB}). Another process holds "
-                           f"the card; some engines start in a slow mode if it isn't empty. "
-                           f"Set HANGAR_HEADROOM_MIB if your desktop runs on it.")
+    if r.gpus == 0:
+        gpus = []
+    else:
+        gpus = gpus if gpus is not None else pick_gpus(r)
+        if not gpus:
+            raise RuntimeError(f"no free GPU for {name} (needs {r.gpus} card(s) with {r.min_vram_mib} MiB); "
+                               f"running: {', '.join(b['recipe'] for b in bays()) or 'nothing'}")
+        ok, used = gpu.wait_free(gpus, HEADROOM_MIB, timeout_s=int(os.environ.get("HANGAR_FREE_TIMEOUT", 120)))
+        if not ok:
+            raise RuntimeError(f"GPU(s) {gpus} not free: {used} MiB in use (> {HEADROOM_MIB}). Another process holds "
+                               f"the card; some engines start in a slow mode if it isn't empty. "
+                               f"Set HANGAR_HEADROOM_MIB if your desktop runs on it.")
     port = _free_port()
     cmd = argv(r, prof, eng, port)
-    env = {**os.environ, **r.env, "CUDA_VISIBLE_DEVICES": ",".join(map(str, gpus))}
+    env = {**os.environ, **r.env}
+    if gpus:
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, gpus))
     key = secrets.token_hex(24) if eng.api_key_env else ""
     if key:
         env[eng.api_key_env] = key
     logf = run_dir() / f"{name}.log"
+    where = f"gpu {gpus}" if gpus else "remote"
     with open(logf, "ab") as lf:
-        lf.write(f"\n=== {time.strftime('%F %T')} hangar up {name} [{prof.name}] gpu {gpus} port {port}\n"
+        lf.write(f"\n=== {time.strftime('%F %T')} hangar up {name} [{prof.name}] {where} port {port}\n"
                  f"{' '.join(cmd)}\n".encode())
         lf.flush()
         cwd = None if eng.command else eng.src(r.commit)
@@ -247,7 +257,7 @@ def up(name, profile_name=None, gpus=None, wait_s=900, log=print):
                 if resp.status == 200:
                     state["ready"] = True
                     _save(state)
-                    log(f"up: {name} [{prof.name}, {prof.ctx} ctx] on GPU {gpus}, port {port}")
+                    log(f"up: {name} [{prof.name}, {prof.ctx} ctx] on {where}, port {port}")
                     return state
         except OSError:
             pass

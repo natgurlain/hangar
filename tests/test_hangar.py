@@ -105,7 +105,8 @@ class TestConfig(Env):
         for n in names:
             r = config.recipe(n)
             self.assertIn(r.engine, config.engines())
-            self.assertIn("model", r.files)
+            if r.gpus > 0:
+                self.assertIn("model", r.files)
 
     def test_rejects_unpinned_and_bad_names(self):
         (config.RECIPES / "x.toml").write_text('name = "x"\nengine = "fake"\ncommit = "main"\n[profiles.a]\nctx = 1\n')
@@ -826,8 +827,138 @@ class TestProduction(Env):
         self.assertEqual(r.returncode, 0, r.stderr)
         import zipfile
         names = zipfile.ZipFile(next(out.glob("*.whl"))).namelist()
+        self.assertIn("hangar/_data/recipes/qwen4-35b-a3b.toml", names)
         for want in ("hangar/_data/recipes/qwen4-35b-a3b.toml", "hangar/_data/engines/strata.toml",
                      "hangar/_data/tools/strata_expert_profile.py", "hangar/proxy.py"):
             self.assertIn(want, names)
         self.assertTrue(any(n.endswith("entry_points.txt") for n in names))
+
+
+class TestRemoteAndIdle(Env):
+    """Remote (gpus = 0) bays, auto_start = false, and watchdog idle/max_uptime auto-shutdown."""
+
+    start_proxy, call, get = TestBaysAndProxy.start_proxy, TestBaysAndProxy.call, TestBaysAndProxy.get
+
+    def _remote_recipe(self, name, extra=""):
+        (config.RECIPES / f"{name}.toml").write_text(
+            f'name = "{name}"\nengine = "fake"\ncommit = "deadbeef"\ngpus = 0\n{extra}\n'
+            f'[files]\nmodel = {{ url = "https://example.invalid/{name}.gguf", sha256 = "{SHA0}" }}\n'
+            f'[profiles.default]\nctx = 4096\n'
+        )
+        r = config.recipe(name)
+        p = r.files["model"].local(name)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x")
+        return r
+
+    def test_remote_bay_runs_alongside_local_gpu_without_eviction(self):
+        self.recipe("local")
+        self._remote_recipe("cloud")
+        port = self.start_proxy()
+        self.assertEqual(self.call(port, "local", stream=False)[0], 200)
+        self.assertEqual(self.call(port, "cloud", stream=False)[0], 200)
+        up = {b["recipe"]: b for b in bays.bays()}
+        self.assertEqual(set(up), {"local", "cloud"})
+        self.assertEqual(up["local"]["gpus"], [0])
+        self.assertEqual(up["cloud"]["gpus"], [])
+
+    def test_auto_start_false_requires_manual_up(self):
+        self._remote_recipe("cloud", extra="auto_start = false\n")
+        port = self.start_proxy()
+        st, body = self.call(port, "cloud", stream=False)
+        self.assertEqual(st, 503)
+        self.assertIn("manual start required", body)
+        self.assertIsNone(bays.bay("cloud"))
+        bays.up("cloud", log=lambda *_: None)
+        st, body = self.call(port, "cloud", stream=False)
+        self.assertEqual(st, 200)
+        self.assertIn("hi from cloud", body)
+
+    def test_watchdog_stops_idle_and_respects_hold(self):
+        self._remote_recipe("cloud", extra="idle_timeout_s = 10\n")
+        b = bays.up("cloud", log=lambda *_: None)
+        proxy._last_used["cloud"] = time.time() - 30
+        proxy.set_hold("cloud", True)
+        proxy.watchdog_round({}, log=lambda *_: None)
+        self.assertIsNotNone(bays.bay("cloud"))          # held: stays up
+        proxy.set_hold("cloud", False)
+        proxy.watchdog_round({}, log=lambda *_: None)
+        self.assertIsNone(bays.bay("cloud"))             # unheld + idle: stopped
+        self.assertFalse(bays.is_alive(b))
+
+    def test_watchdog_stops_on_max_uptime(self):
+        self._remote_recipe("cloud", extra="max_uptime_s = 10\n")
+        b = bays.up("cloud", log=lambda *_: None)
+        b["started"] = time.time() - 30
+        bays._save(b)
+        proxy._last_used["cloud"] = time.time()          # recently used, but past max_uptime_s
+        proxy.watchdog_round({}, log=lambda *_: None)
+        self.assertIsNone(bays.bay("cloud"))
+
+    def test_http_control_up_down_hold_and_rich_status(self):
+        self._remote_recipe("cloud", extra="auto_start = false\nidle_timeout_s = 1800\n")
+        port = self.start_proxy()
+
+        def post(path, payload):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                conn.request("POST", path, body=json.dumps(payload), headers={"Content-Type": "application/json"})
+                r = conn.getresponse()
+                return r.status, json.loads(r.read())
+            finally:
+                conn.close()
+
+        st = json.loads(self.get(port, "/hangar/status")[1])
+        self.assertEqual(st["models"]["cloud"]["state"], "parked")
+        self.assertEqual(st["models"]["cloud"]["location"], "remote")
+        self.assertEqual(st["models"]["cloud"]["idle_timeout_s"], 1800)
+
+        code, body = post("/hangar/up", {"model": "cloud"})
+        self.assertEqual(code, 202)
+        self.assertEqual(body["state"], "starting")
+
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            st = json.loads(self.get(port, "/hangar/status")[1])
+            if st["models"]["cloud"]["state"] == "up":
+                break
+            time.sleep(0.1)
+        self.assertEqual(st["models"]["cloud"]["state"], "up")
+
+        code, body = post("/hangar/hold", {"model": "cloud"})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["held"])
+        st = json.loads(self.get(port, "/hangar/status")[1])
+        self.assertTrue(st["models"]["cloud"]["held"])
+
+        code, body = post("/hangar/release", {"model": "cloud"})
+        self.assertEqual(code, 200)
+        self.assertFalse(body["held"])
+
+        code, body = post("/hangar/down", {"model": "cloud"})
+        self.assertEqual(code, 202)
+        self.assertEqual(body["state"], "stopping")
+
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            st = json.loads(self.get(port, "/hangar/status")[1])
+            if st["models"]["cloud"]["state"] == "parked":
+                break
+            time.sleep(0.1)
+        self.assertEqual(st["models"]["cloud"]["state"], "parked")
+
+    def test_bundled_colab_recipes_validate(self):
+        config.RECIPES = ROOT / "recipes"
+        config.ENGINES = ROOT / "engines"
+        eng = config.engines()["colab-g4"]
+        for name in ("qwen4-35b-a3b-colab", "glm-5.3-flash-colab"):
+            r = config.recipe(name)
+            self.assertEqual(r.gpus, 0)
+            self.assertFalse(r.auto_start)
+            self.assertGreater(r.idle_timeout_s, 0)
+            self.assertGreater(r.max_uptime_s, 0)
+            cmd = bays.argv(r, r.profile(), eng, 18123)
+            self.assertIn("--port", cmd)
+            self.assertIn("18123", cmd)
+
 

@@ -42,6 +42,8 @@ _last_used = {}
 _inflight = {}
 _inflight_lock = threading.Lock()
 _stopping = set()
+_starting = {}                   # model -> {"profile": name, "started": ts}
+_start_errors = {}               # model -> last async start error string
 LOCAL = ("127.0.0.1", "localhost", "::1")
 
 
@@ -138,6 +140,8 @@ def ensure(name, log=print):
         if _usable(b):
             return b
         r = config.recipe(name)
+        if not r.auto_start:
+            raise RuntimeError(f"{name} is parked (manual start required): run hangar up {name}")
         if bays.pick_gpus(r) is None:
             held = holds()
             now = time.time()
@@ -285,7 +289,64 @@ class Handler(BaseHTTPRequestHandler):
         name = obj.get("model")
         if not name or not isinstance(name, str):
             return self._json(400, {"error": "missing 'model'", "models": config.recipe_names()})
+        path = self.path.split("?")[0]
+        if path in ("/hangar/up", "/hangar/down", "/hangar/hold", "/hangar/release"):
+            return self._control(path, name, obj)
         self._forward(name, body)
+
+    def _control(self, path, name, obj):
+        if name not in config.recipe_names():
+            return self._json(404, {"error": f"unknown model '{name}'", "models": config.recipe_names()})
+        if path in ("/hangar/hold", "/hangar/release"):
+            on = path == "/hangar/hold"
+            set_hold(name, on)
+            return self._json(200, {"model": name, "held": on})
+        if path == "/hangar/up":
+            try:
+                r = config.recipe(name)
+                prof = r.profile(obj.get("profile"))
+            except config.ConfigError as e:
+                return self._json(400, {"error": str(e)})
+            if (b := bays.bay(name)) and b.get("ready", True):
+                if b["profile"] == prof.name:
+                    return self._json(200, {"model": name, "state": "up", "profile": b["profile"]})
+                return self._json(409, {"error": f"{name} is already up with profile {b['profile']}; stop it first"})
+            with _inflight_lock:
+                if name in _starting:
+                    return self._json(202, {"model": name, "state": "starting", "profile": _starting[name]["profile"]})
+                _starting[name] = {"profile": prof.name, "started": time.time()}
+                _start_errors.pop(name, None)
+
+            def run_up():
+                try:
+                    bays.up(name, prof.name, log=lambda m: print(time.strftime("%T"), m, flush=True))
+                except Exception as e:  # noqa: BLE001
+                    with _inflight_lock:
+                        _start_errors[name] = str(e)
+                    print(f"{time.strftime('%T')} up failed ({name}): {e}", flush=True)
+                finally:
+                    with _inflight_lock:
+                        _starting.pop(name, None)
+
+            threading.Thread(target=run_up, daemon=True).start()
+            return self._json(202, {"model": name, "state": "starting", "profile": prof.name})
+        if path == "/hangar/down":
+            with _inflight_lock:
+                if name in _stopping:
+                    return self._json(202, {"model": name, "state": "stopping"})
+                if not bays.bay(name) and name not in _starting:
+                    return self._json(200, {"model": name, "state": "parked", "stopped": False})
+                _stopping.add(name)
+
+            def run_down():
+                try:
+                    bays.down(name)
+                finally:
+                    with _inflight_lock:
+                        _stopping.discard(name)
+
+            threading.Thread(target=run_down, daemon=True).start()
+            return self._json(202, {"model": name, "state": "stopping"})
 
     def _chunk(self, data):
         self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
@@ -442,17 +503,56 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def status():
-    """What the running proxy is doing: models up, requests in progress, queues on serial engines."""
+    """What the running proxy is doing: models up, requests in progress, queues on serial engines, per-model state."""
     with _inflight_lock:
         inflight = {m: n for m, n in _inflight.items() if n}
         qs = {m: q for m, q in _turns.items() if q}
+        starting = dict(_starting)
+        stopping = set(_stopping)
+        errors = dict(_start_errors)
     queues = {}
     for m, q in qs.items():
         n, oldest = q.waiting()
         queues[m] = {"waiting": n, "oldest_wait_s": round(oldest, 1)}
-    up = [b["recipe"] for b in bays.bays() if b.get("ready", True)]
+    running = {b["recipe"]: b for b in bays.bays()}
+    up = [n for n, b in running.items() if b.get("ready", True)]
+    held = holds()
+    now = time.time()
+    models = {}
+    for n in config.recipe_names():
+        try:
+            r = config.recipe(n)
+        except config.ConfigError:
+            continue
+        b = running.get(n)
+        if n in stopping:
+            st = "stopping"
+        elif n in starting or (b and not b.get("ready", True)):
+            st = "starting"
+        elif b:
+            st = "up"
+        else:
+            st = "parked"
+        started_ts = b["started"] if b else (starting[n]["started"] if n in starting else None)
+        last_ts = _last_used.get(n, b["started"]) if b else None
+        models[n] = {
+            "state": st,
+            "location": "gpu" if r.gpus > 0 else "remote",
+            "gpus": b["gpus"] if b else [],
+            "profile": b["profile"] if b else (starting[n]["profile"] if n in starting else None),
+            "profiles": list(r.profiles),
+            "inflight": inflight.get(n, 0),
+            "waiting": queues.get(n, {}).get("waiting", 0),
+            "held": n in held,
+            "uptime_s": round(now - started_ts) if started_ts else 0,
+            "idle_s": round(now - last_ts) if (b and b.get("ready", True) and last_ts) else 0,
+            "idle_timeout_s": r.idle_timeout_s,
+            "max_uptime_s": r.max_uptime_s,
+            "auto_start": r.auto_start,
+            "error": errors.get(n),
+        }
     return {"up": up, "inflight": inflight, "queues": queues, "draining": _draining.is_set(),
-            "uptime_s": round(time.time() - obs.STARTED), "held": sorted(holds())}
+            "uptime_s": round(now - obs.STARTED), "held": sorted(held), "models": models}
 
 
 def watchdog_round(fails, log=print):
@@ -470,6 +570,29 @@ def watchdog_round(fails, log=print):
             continue
         if not b.get("ready"):
             continue
+        try:
+            r = config.recipe(n)
+        except config.ConfigError:
+            r = None
+        if r and (r.idle_timeout_s > 0 or r.max_uptime_s > 0) and n not in holds():
+            now = time.time()
+            idle_s = now - _last_used.get(n, b["started"])
+            uptime_s = now - b["started"]
+            reason = None
+            if r.idle_timeout_s > 0 and idle_s >= r.idle_timeout_s:
+                reason = ("watchdog_idle", f"idle for {idle_s:.0f}s (>= {r.idle_timeout_s}s)")
+            elif r.max_uptime_s > 0 and uptime_s >= r.max_uptime_s:
+                reason = ("watchdog_max_uptime", f"reached max uptime {uptime_s:.0f}s (>= {r.max_uptime_s}s)")
+            if reason and _swap.acquire(timeout=1):
+                try:
+                    if not _inflight.get(n) and n not in holds():
+                        log(f"{time.strftime('%T')} watchdog: {n} {reason[1]}; stopping it")
+                        obs.event(reason[0])
+                        bays.down(n)
+                        fails.pop(n, None)
+                        continue
+                finally:
+                    _swap.release()
         if bays.healthy(b):
             fails.pop(n, None)
             continue

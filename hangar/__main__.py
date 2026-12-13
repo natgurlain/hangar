@@ -36,7 +36,11 @@ def cmd_ls(a):
         except config.ConfigError as e:
             print(f"  {n:<22} BROKEN: {e}")
             continue
-        state = f"up [{up[n]['profile']}] gpu {up[n]['gpus']}" if n in up else "parked"
+        if n in up:
+            where = f"gpu {up[n]['gpus']}" if up[n]["gpus"] else "remote"
+            state = f"up [{up[n]['profile']}] {where}"
+        else:
+            state = "parked"
         print(f"  {n:<22} {r.engine:<11} profiles: {', '.join(r.profiles):<26} {state}{'  (held)' if n in held else ''}")
 
 
@@ -85,8 +89,9 @@ def cmd_status(a):
         print(f"GPU {g.index} {g.name}: {g.used_mib}/{g.total_mib} MiB used, {g.power_limit_w:.0f} W limit"
               f"  {', '.join(on) or '(empty)'}")
     for b in bays.bays():
+        where = "" if b["gpus"] else " (remote)"
         print(f"  {b['recipe']} [{b['profile']}, ctx {b['ctx']}] pid {b['pid']} port {b['port']} "
-              f"{b['engine']}@{b['commit'][:8]}")
+              f"{b['engine']}@{b['commit'][:8]}{where}")
     if not gpu.gpus():
         print("no NVIDIA GPU found (nvidia-smi)")
     st = _serve_status()
