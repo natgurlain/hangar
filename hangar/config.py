@@ -105,6 +105,10 @@ class Recipe:
     auto_start: bool = True  # false: POST to a parked model returns 503 instead of starting it
     prefer_when_up: str = "" # if this other recipe is up and ready, route inference requests to it instead
     start_timeout_s: int = 900
+    max_completion_tokens: int = 0
+    capabilities: list = field(default_factory=list)
+    default_parameters: dict = field(default_factory=dict)
+    mode_parameters: dict = field(default_factory=dict)
 
     def model_dir(self):
         return HOME / "models" / (self.store or self.name)
@@ -194,12 +198,21 @@ def recipe(name):
     prefer_when_up = str(d.get("prefer_when_up", "")).strip()
     if prefer_when_up and (not NAME_RX.match(prefer_when_up) or prefer_when_up == name):
         raise ConfigError(f"{name}: bad prefer_when_up {prefer_when_up!r}")
+    meta = d.get("meta", {})
+    max_completion_tokens = int(meta.get("max_completion_tokens", 0))
+    if max_completion_tokens < 0:
+        raise ConfigError(f"{name}: invalid meta.max_completion_tokens")
+    capabilities = [str(c) for c in meta.get("capabilities", [])]
+    raw_defaults = d.get("defaults", {})
+    default_parameters = {k: v for k, v in raw_defaults.items() if not isinstance(v, dict)}
+    mode_parameters = {k: dict(v) for k, v in raw_defaults.get("modes", {}).items() if isinstance(v, dict)}
     r = Recipe(name=name, engine=d["engine"], commit=d["commit"], files=files, flags=serve.get("flags", []),
                profiles=profiles, default_profile=default, env=env, gpus=gpus,
                min_vram_mib=int(d.get("min_vram_mib", 0)), fit=d.get("fit", {}), store=store, prepare=prepare,
                engine_config=serve.get("config", {}), idle_timeout_s=idle_timeout_s, max_uptime_s=max_uptime_s,
                auto_start=bool(d.get("auto_start", True)), start_timeout_s=start_timeout_s,
-               prefer_when_up=prefer_when_up)
+               prefer_when_up=prefer_when_up, max_completion_tokens=max_completion_tokens,
+               capabilities=capabilities, default_parameters=default_parameters, mode_parameters=mode_parameters)
     r.profile()  # default must exist
     return r
 

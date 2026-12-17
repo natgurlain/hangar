@@ -81,3 +81,23 @@ flags = ["--expert-cache", "10240"]          # still every expert in VRAM with t
 [profiles.1m]
 ctx = 1048576
 flags = ["--expert-cache", "auto"]           # 2,914 experts off the GPU: about half the speed
+
+[meta]
+max_completion_tokens = 32768
+capabilities = ["tools", "vision", "reasoning"]
+
+[defaults]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+presence_penalty = 0.0
+repetition_penalty = 1.0
+
+[defaults.modes.non_thinking]
+temperature = 0.7
+top_p = 0.8
+top_k = 20
+min_p = 0.0
+presence_penalty = 1.5
+repetition_penalty = 1.0

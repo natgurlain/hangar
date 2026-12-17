@@ -1029,3 +1029,25 @@ class TestRemoteAndIdle(Env):
         proxy.watchdog_round({}, log=lambda *_: None)
         self.assertIsNone(bays.bay("stuck"))
         self.assertIn("did not become ready within 10s", proxy._start_errors.get("stuck", ""))
+
+    def test_models_endpoint_exposes_context_capabilities_and_defaults(self):
+        self.recipe("a", ctx=65536, extra=(
+            '\n[meta]\nmax_completion_tokens = 32768\ncapabilities = ["tools", "reasoning"]\n'
+            '\n[defaults]\ntemperature = 1.0\ntop_p = 0.95\n'
+            '\n[defaults.modes.non_thinking]\ntemperature = 0.7\npresence_penalty = 1.5\n'
+        ))
+        port = self.start_proxy()
+        code, body = self.get(port, "/v1/models")
+        self.assertEqual(code, 200)
+        m = {x["id"]: x for x in json.loads(body)["data"]}["a"]
+        self.assertEqual(m["context_length"], 65536)
+        self.assertEqual(m["max_model_len"], 65536)
+        self.assertEqual(m["max_completion_tokens"], 32768)
+        self.assertEqual(m["capabilities"], ["tools", "reasoning"])
+        self.assertEqual(m["default_parameters"], {"temperature": 1.0, "top_p": 0.95})
+        self.assertEqual(m["mode_parameters"], {"non_thinking": {"temperature": 0.7, "presence_penalty": 1.5}})
+
+        code, single = self.get(port, "/v1/models/a")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(single), m)
+        self.assertEqual(self.get(port, "/v1/models/nope")[0], 404)

@@ -257,9 +257,14 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/v1/models":
             up = {b["recipe"]: b for b in bays.bays()}
-            data = [{"id": n, "object": "model", "owned_by": "hangar",
-                     "status": "up" if n in up else "parked"} for n in config.recipe_names()]
+            data = [model_info(n, up) for n in config.recipe_names()]
             return self._json(200, {"object": "list", "data": data})
+        if path.startswith("/v1/models/"):
+            name = path[len("/v1/models/"):]
+            if name not in config.recipe_names():
+                return self._json(404, {"error": f"unknown model '{name}'", "models": config.recipe_names()})
+            up = {b["recipe"]: b for b in bays.bays()}
+            return self._json(200, model_info(name, up))
         if path in ("/health", "/"):
             return self._json(200, {"status": "draining" if _draining.is_set() else "ok",
                                     "up": [b["recipe"] for b in bays.bays()]})
@@ -519,6 +524,29 @@ class Handler(BaseHTTPRequestHandler):
                 if u := obs.usage(tail):
                     rec["usage"] = u
                 obs.record(rec)
+
+
+def model_info(name, up=None):
+    """OpenAI /v1/models entry enriched with active/default context length, capabilities, and sampling defaults."""
+    up = {b["recipe"]: b for b in bays.bays()} if up is None else up
+    b = up.get(name)
+    entry = {"id": name, "object": "model", "owned_by": "hangar", "status": "up" if b else "parked"}
+    try:
+        r = config.recipe(name)
+    except config.ConfigError:
+        return entry
+    ctx = b["ctx"] if b else r.profile().ctx
+    entry["context_length"] = ctx
+    entry["max_model_len"] = ctx
+    if r.max_completion_tokens > 0:
+        entry["max_completion_tokens"] = r.max_completion_tokens
+    if r.capabilities:
+        entry["capabilities"] = list(r.capabilities)
+    if r.default_parameters:
+        entry["default_parameters"] = dict(r.default_parameters)
+    if r.mode_parameters:
+        entry["mode_parameters"] = {k: dict(v) for k, v in r.mode_parameters.items()}
+    return entry
 
 
 def status():
